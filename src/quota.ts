@@ -159,6 +159,9 @@ export async function findCodexBinary(): Promise<string | null> {
     join(homedir(), '.bun', 'bin', 'codex'),
     '/opt/homebrew/bin/codex',
     '/usr/local/bin/codex',
+    '/Applications/ChatGPT.app/Contents/Resources/codex-cli/CodexCLI.app/Contents/MacOS/codex',
+    '/Applications/Codex.app/Contents/Resources/codex',
+    join(homedir(), 'Applications', 'ChatGPT.app', 'Contents', 'Resources', 'codex-cli', 'CodexCLI.app', 'Contents', 'MacOS', 'codex'),
   ]
   for (const candidate of candidates) {
     if (await fileExists(candidate)) return candidate

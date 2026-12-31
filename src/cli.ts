@@ -180,7 +180,7 @@ async function main(): Promise<void> {
       process.stdout.write([
         `反重力 Gemini:     5h ${g?.fiveHourPct ?? '—'}% | 周 ${g?.weeklyPct ?? '—'}%`,
         `反重力 Claude/GPT: 5h ${c?.fiveHourPct ?? '—'}% | 周 ${c?.weeklyPct ?? '—'}%`,
-        `本机 Codex:        ${snapshot.codexBinary ? '已就绪' : 'CLI未在PATH'} (auth=${snapshot.codexLoggedIn ? '已登录' : '未登录'}, 今日 ${snapshot.codexTodayRuns} 次)`,
+        `本机 Codex:        ${snapshot.codexBinary ? `已就绪 (${snapshot.codexBinary})` : 'CLI未在PATH'} (auth=${snapshot.codexLoggedIn ? '已登录' : '未登录'}, 今日 ${snapshot.codexTodayRuns} 次)`,
         `OpenAI 赠金:       ${snapshot.openaiApiConfigured ? `本月已用 $${snapshot.openaiMonthlyEstimatedUsd.toFixed(2)} / $${snapshot.openaiMonthlyBudgetUsd}` : '未配置 OPENAI_API_KEY'}`,
         `默认推荐通道:      ${formatChannelShortLabel(snapshot.recommended)} (${snapshot.recommendedReason})`,
         '',
