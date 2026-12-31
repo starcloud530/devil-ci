@@ -101,7 +101,7 @@ test('Feishu Card 2.0 builders produce valid schema 2.0 cards with callback beha
   const snapshot: QuotaSnapshot = {
     capturedAt: '2026-12-31T14:00:00Z',
     agyAvailable: true,
-    agyBinary: '/Users/a/.local/bin/agy',
+    agyBinary: '/usr/local/bin/agy',
     agyGemini: { name: 'Gemini Models', fiveHourPct: 100, weeklyPct: 95, minPct: 95 },
     agyClaude: { name: 'Claude and GPT models', fiveHourPct: 100, weeklyPct: 100, minPct: 100 },
     codexBinary: '/opt/homebrew/bin/codex',
@@ -121,12 +121,12 @@ test('Feishu Card 2.0 builders produce valid schema 2.0 cards with callback beha
     recommendedReason: '反重力 Claude/GPT 剩余 100%（最充裕）',
   }
   const pr = {
-    repo: 'starcloud530/AgentOS',
+    repo: 'example/demo-repo',
     number: 171,
     title: 'ci: integrate Devil CI',
     body: '',
-    author: 'starcloud530',
-    url: 'https://github.com/starcloud530/AgentOS/pull/171',
+    author: 'maintainer',
+    url: 'https://github.com/example/demo-repo/pull/171',
     isDraft: false,
     baseRefName: 'main',
     headRefName: 'feat/devil-ci-integration',
@@ -198,7 +198,7 @@ test('Feishu Card 2.0 builders produce valid schema 2.0 cards with callback beha
       duration_ms: 12300,
     },
     quotaAfter: snapshot,
-    commentUrl: 'https://github.com/starcloud530/AgentOS/pull/171#issuecomment-1',
+    commentUrl: 'https://github.com/example/demo-repo/pull/171#issuecomment-1',
   })
   assert.equal(resultCard.schema, '2.0')
   assert.match(JSON.stringify(resultCard), /审阅放行/)

@@ -403,7 +403,7 @@ export async function installMacLaunchAgent(params: {
   if (process.platform !== 'darwin') {
     throw new Error('feishu-install-service 目前仅支持 macOS launchd')
   }
-  const label = params.label ?? 'com.starcloud.devil-ci-feishu-bridge'
+  const label = params.label ?? 'io.devil-ci.feishu-bridge'
   const here = dirname(fileURLToPath(import.meta.url))
   const cliJsPath = resolve(here, 'cli.js')
   const projectRoot = here.endsWith(join('dist', 'src')) ? resolve(here, '..', '..') : resolve(here, '..')

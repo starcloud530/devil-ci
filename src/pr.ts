@@ -329,7 +329,7 @@ export async function runPrReview(options: RunPrReviewOptions): Promise<RunPrRev
     timeoutMs: options.timeoutMs ?? 600_000,
   })
 
-  const reportPath = join(outputDir, 'report.md')
+  const reportPath = join(outputDir, 'summary.md')
   const reportMarkdown = await readFile(reportPath, 'utf8')
 
   const hitRateLimit = verdict.errors.some((e) => /429|rate.?limit|quota/i.test(e))

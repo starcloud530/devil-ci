@@ -87,13 +87,37 @@ export async function runAgyReadOnly(options: AgyExecOptions): Promise<AgyExecRe
     mkdir(dirname(resolve(options.outputJsonPath)), { recursive: true, mode: 0o700 }),
   ])
 
+  const readOnlySettings = JSON.stringify({
+    permissions: {
+      allow: [
+        'command(git diff:*)',
+        'command(git show:*)',
+        'command(git status:*)',
+        'command(git log:*)',
+        'command(git ls-files:*)',
+        'command(git grep:*)',
+        'command(git rev-parse:*)',
+        'command(ls:*)',
+        'command(rg:*)',
+        'command(grep:*)',
+        'command(cat:*)',
+        'command(head:*)',
+        'command(tail:*)',
+        'command(find:*)',
+        'command(wc:*)',
+        'command(sed:*)',
+        'command(nl:*)',
+      ],
+    },
+  })
+
   const timeoutSec = Math.max(30, Math.ceil(options.timeoutMs / 1000))
   const args: string[] = [
     '--output-format', 'json',
     '--json-schema', resolve(options.schemaPath),
     '--disable-slash-commands',
     '--sandbox',
-    '--mode', 'plan',
+    '--settings', readOnlySettings,
     '--print-timeout', `${timeoutSec}s`,
   ]
   if (options.model?.trim()) {
