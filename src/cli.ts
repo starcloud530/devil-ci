@@ -2,9 +2,12 @@
 import { readFile, writeFile } from 'node:fs/promises'
 import { resolve } from 'node:path'
 
-import { runDevilReview } from './engine.ts'
+import { formatUsd } from './cost.ts'
+import { planDevilReview, runDevilReview, runJudgeFromLanes, runSingleLane } from './engine.ts'
 import { extractPriorFindingsFromComment } from './render.ts'
-import type { DevilMode, PrBackground, PriorFinding } from './types.ts'
+import type { DevilMode, DevilReviewOptions, PrBackground, PriorFinding, ReviewLane } from './types.ts'
+
+const VALID_LANES = new Set<ReviewLane>(['correctness', 'test-audit', 'contract-fact', 'security-cost'])
 
 function parseArgs(argv: readonly string[]): { command: string; flags: Record<string, string | boolean> } {
   const command = argv[0] ?? 'help'
@@ -70,29 +73,56 @@ async function loadPriors(flags: Record<string, string | boolean>): Promise<Prio
   return []
 }
 
+async function buildBaseOptions(flags: Record<string, string | boolean>): Promise<DevilReviewOptions | null> {
+  const repoPath = strFlag(flags, 'repo') ?? process.cwd()
+  const baseRef = strFlag(flags, 'base')
+  const headRef = strFlag(flags, 'head') ?? 'HEAD'
+  const outputDir = strFlag(flags, 'output')
+  if (!baseRef || !outputDir) {
+    process.stderr.write('必须提供 --base 与 --output\n')
+    process.exitCode = 2
+    return null
+  }
+  const rawMode = strFlag(flags, 'mode') ?? 'nightmare'
+  const mode: DevilMode = rawMode === 'strict' ? 'strict' : 'nightmare'
+  const prEventPath = strFlag(flags, 'pr-event')
+  const prBackground = prEventPath ? await readPrEvent(resolve(prEventPath)) : undefined
+  const priorFindings = await loadPriors(flags)
+
+  return {
+    repoPath: resolve(repoPath),
+    baseRef,
+    headRef,
+    outputDir: resolve(outputDir),
+    mode,
+    rulesPath: strFlag(flags, 'rules-path'),
+    prBackground,
+    priorFindings,
+    prosecutorModel: strFlag(flags, 'prosecutor-model') ?? process.env.DEVIL_CI_PROSECUTOR_MODEL,
+    prosecutorReasoningEffort: strFlag(flags, 'prosecutor-effort') ?? process.env.DEVIL_CI_PROSECUTOR_EFFORT,
+    judgeModel: strFlag(flags, 'judge-model') ?? process.env.DEVIL_CI_JUDGE_MODEL,
+    judgeReasoningEffort: strFlag(flags, 'judge-effort') ?? process.env.DEVIL_CI_JUDGE_EFFORT,
+    codexBinary: strFlag(flags, 'codex-bin'),
+    apiKey: process.env.OPENAI_API_KEY,
+    apiBaseUrl: process.env.OPENAI_BASE_URL,
+    timeoutMs: (numFlag(flags, 'timeout-sec') ?? 600) * 1000,
+    maxPathsPerShard: numFlag(flags, 'max-paths-per-shard'),
+    maxShardsPerLane: numFlag(flags, 'max-shards'),
+    concurrency: numFlag(flags, 'concurrency'),
+    skipMergeTree: flags['skip-merge-tree'] === true,
+  }
+}
+
 function printHelp(): void {
   process.stdout.write([
     'Devil CI — 噩梦级对抗式 AI 代码审查引擎',
     '',
     '用法：',
-    '  devil-ci review --repo <dir> --base <ref> --head <ref> --output <dir> [选项]',
+    '  devil-ci review --repo <dir> --base <ref> --head <ref> --output <dir> [选项]   # 一站式全流程',
+    '  devil-ci plan   --repo <dir> --base <ref> --head <ref> --output <dir> [选项]   # 计算触发通道',
+    '  devil-ci lane   --lane <name> --repo <dir> --base <ref> --head <ref> --output <dir>',
+    '  devil-ci judge  --lanes-dir <dir> --repo <dir> --base <ref> --head <ref> --output <dir>',
     '  devil-ci extract-priors --input <comment.md> --output <priors.json>',
-    '',
-    '选项：',
-    '  --mode nightmare|strict          审查模式（默认 nightmare）',
-    '  --rules-path <rel-path>          项目规则相对路径（强制从 base 读取，默认 .devilci/rules.md）',
-    '  --pr-event <github-event.json>   GitHub pull_request 事件 JSON（读取 PR 标题与描述）',
-    '  --prior-comment <file>           上一轮 Devil CI 评论正文（自动提取未结清阻断项）',
-    '  --prior-findings <file>          上一轮未结清阻断项 JSON',
-    '  --prosecutor-model <model>       Layer 1 检察官模型名',
-    '  --prosecutor-effort <effort>     Layer 1 推理深度（默认 high）',
-    '  --judge-model <model>            Layer 2 法官模型名（默认同检察官）',
-    '  --judge-effort <effort>          Layer 2 推理深度（默认 high）',
-    '  --codex-bin <path>               Codex CLI 路径（默认 codex）',
-    '  --timeout-sec <seconds>          单次 Codex 调用超时秒数（默认 600）',
-    '  --max-paths-per-shard <n>        单分片最大路径数（默认 25）',
-    '  --max-shards <n>                 单通道最大分片数（默认 4）',
-    '  --concurrency <n>                并行分片数（默认 4）',
     '',
     '退出码：0=通过，1=阻断（有 P0/P1/高置信 P2），2=执行异常（Fail-Closed）',
     '',
@@ -121,60 +151,61 @@ async function main(): Promise<void> {
     return
   }
 
-  if (command !== 'review') {
+  const baseOptions = await buildBaseOptions(flags)
+  if (!baseOptions) return
+
+  try {
+    if (command === 'plan') {
+      const plan = await planDevilReview(baseOptions)
+      process.stdout.write(JSON.stringify(plan) + '\n')
+      return
+    }
+
+    if (command === 'lane') {
+      const lane = strFlag(flags, 'lane') as ReviewLane | undefined
+      if (!lane || !VALID_LANES.has(lane)) {
+        process.stderr.write('lane 命令需要 --lane correctness|test-audit|contract-fact|security-cost\n')
+        process.exitCode = 2
+        return
+      }
+      const bundle = await runSingleLane({ ...baseOptions, onlyLane: lane })
+      const findings = bundle.shards.reduce((s, r) => s + (r.report?.findings.length ?? 0), 0)
+      process.stdout.write(
+        `[devil-ci:lane] lane=${lane} shards=${bundle.shards.length} findings=${findings} errors=${bundle.errors.length} est_cost=${formatUsd(bundle.usage.estimated_cost_usd)}\n`,
+      )
+      if (bundle.errors.length > 0) process.exitCode = 2
+      return
+    }
+
+    if (command === 'judge') {
+      const lanesDir = strFlag(flags, 'lanes-dir')
+      if (!lanesDir) {
+        process.stderr.write('judge 命令需要 --lanes-dir <dir>\n')
+        process.exitCode = 2
+        return
+      }
+      const verdict = await runJudgeFromLanes({ ...baseOptions, lanesDir: resolve(lanesDir) })
+      process.stdout.write(
+        `[devil-ci:judge] conclusion=${verdict.conclusion} blocking=${verdict.blocking_findings.length} advisory=${verdict.advisory_findings.length} dismissed=${verdict.dismissed_findings.length} errors=${verdict.errors.length} est_cost=${formatUsd(verdict.total_usage.estimated_cost_usd)}\n`,
+      )
+      if (verdict.conclusion === 'blocked') process.exitCode = 1
+      else if (verdict.conclusion === 'error') process.exitCode = 2
+      return
+    }
+
+    if (command === 'review') {
+      const verdict = await runDevilReview(baseOptions)
+      process.stdout.write(
+        `[devil-ci] conclusion=${verdict.conclusion} blocking=${verdict.blocking_findings.length} advisory=${verdict.advisory_findings.length} dismissed=${verdict.dismissed_findings.length} errors=${verdict.errors.length} est_cost=${formatUsd(verdict.total_usage.estimated_cost_usd)}\n`,
+      )
+      if (verdict.conclusion === 'blocked') process.exitCode = 1
+      else if (verdict.conclusion === 'error') process.exitCode = 2
+      return
+    }
+
     process.stderr.write(`未知命令: ${command}\n`)
     printHelp()
     process.exitCode = 2
-    return
-  }
-
-  const repoPath = strFlag(flags, 'repo') ?? process.cwd()
-  const baseRef = strFlag(flags, 'base')
-  const headRef = strFlag(flags, 'head') ?? 'HEAD'
-  const outputDir = strFlag(flags, 'output')
-
-  if (!baseRef || !outputDir) {
-    process.stderr.write('devil-ci review 必须提供 --base 与 --output\n')
-    process.exitCode = 2
-    return
-  }
-
-  const rawMode = strFlag(flags, 'mode') ?? 'nightmare'
-  const mode: DevilMode = rawMode === 'strict' ? 'strict' : 'nightmare'
-  const prEventPath = strFlag(flags, 'pr-event')
-  const prBackground = prEventPath ? await readPrEvent(resolve(prEventPath)) : undefined
-  const priorFindings = await loadPriors(flags)
-
-  try {
-    const verdict = await runDevilReview({
-      repoPath: resolve(repoPath),
-      baseRef,
-      headRef,
-      outputDir: resolve(outputDir),
-      mode,
-      rulesPath: strFlag(flags, 'rules-path'),
-      prBackground,
-      priorFindings,
-      prosecutorModel: strFlag(flags, 'prosecutor-model') ?? process.env.DEVIL_CI_PROSECUTOR_MODEL,
-      prosecutorReasoningEffort: strFlag(flags, 'prosecutor-effort') ?? process.env.DEVIL_CI_PROSECUTOR_EFFORT,
-      judgeModel: strFlag(flags, 'judge-model') ?? process.env.DEVIL_CI_JUDGE_MODEL,
-      judgeReasoningEffort: strFlag(flags, 'judge-effort') ?? process.env.DEVIL_CI_JUDGE_EFFORT,
-      codexBinary: strFlag(flags, 'codex-bin'),
-      apiKey: process.env.OPENAI_API_KEY,
-      apiBaseUrl: process.env.OPENAI_BASE_URL,
-      timeoutMs: (numFlag(flags, 'timeout-sec') ?? 600) * 1000,
-      maxPathsPerShard: numFlag(flags, 'max-paths-per-shard'),
-      maxShardsPerLane: numFlag(flags, 'max-shards'),
-      concurrency: numFlag(flags, 'concurrency'),
-      skipMergeTree: flags['skip-merge-tree'] === true,
-    })
-
-    process.stdout.write(
-      `[devil-ci] conclusion=${verdict.conclusion} blocking=${verdict.blocking_findings.length} advisory=${verdict.advisory_findings.length} dismissed=${verdict.dismissed_findings.length} errors=${verdict.errors.length}\n`,
-    )
-    if (verdict.conclusion === 'blocked') process.exitCode = 1
-    else if (verdict.conclusion === 'error') process.exitCode = 2
-    else process.exitCode = 0
   } catch (err: unknown) {
     const message = err instanceof Error ? err.message : String(err)
     process.stderr.write(`[devil-ci] FATAL: ${message}\n`)

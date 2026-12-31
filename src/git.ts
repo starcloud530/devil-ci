@@ -49,8 +49,10 @@ export function isolatedGitEnv(baseEnv: NodeJS.ProcessEnv = process.env): NodeJS
   env.GIT_CONFIG_VALUE_1 = '/dev/null'
   env.GIT_AUTHOR_NAME = 'devil-ci'
   env.GIT_AUTHOR_EMAIL = 'devil-ci@local.invalid'
+  env.GIT_AUTHOR_DATE = '1970-01-01T00:00:00Z'
   env.GIT_COMMITTER_NAME = 'devil-ci'
   env.GIT_COMMITTER_EMAIL = 'devil-ci@local.invalid'
+  env.GIT_COMMITTER_DATE = '1970-01-01T00:00:00Z'
   return env
 }
 

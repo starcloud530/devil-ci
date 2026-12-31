@@ -124,6 +124,8 @@ if (label === 'judge' || schemaPath.includes('judge-verdict')) {
     adjudications,
   }
   writeFileSync(outPath, JSON.stringify(report, null, 2), 'utf8')
+  process.stdout.write(JSON.stringify({ type: 'thread.started', model: 'gpt-5.3-codex' }) + '\n')
+  process.stdout.write(JSON.stringify({ type: 'turn.completed', usage: { input_tokens: 12000, cached_input_tokens: 4000, output_tokens: 800 } }) + '\n')
   process.exit(0)
 }
 
@@ -200,4 +202,6 @@ const report = {
 }
 
 writeFileSync(outPath, JSON.stringify(report, null, 2), 'utf8')
+process.stdout.write(JSON.stringify({ type: 'thread.started', model: 'gpt-5.3-codex' }) + '\n')
+process.stdout.write(JSON.stringify({ type: 'turn.completed', usage: { input_tokens: 20000, cached_input_tokens: 8000, output_tokens: 1500 } }) + '\n')
 process.exit(0)

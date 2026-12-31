@@ -1,8 +1,9 @@
-import { mkdir, writeFile } from 'node:fs/promises'
+import { mkdir, readdir, readFile, writeFile } from 'node:fs/promises'
 import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
 import { runCodexReadOnly } from './codex.ts'
+import { sumUsage, type TokenUsage } from './cost.ts'
 import {
   captureWorkspaceFingerprint,
   fingerprintsEqual,
@@ -10,16 +11,18 @@ import {
   sha256Text,
 } from './git.ts'
 import { buildJudgePrompt, buildProsecutorPrompt } from './prompts.ts'
-import { renderMarkdownReport } from './render.ts'
-import { buildReviewPlan, composeMergedRules } from './routing.ts'
+import { renderLaneSummary, renderMarkdownReport } from './render.ts'
+import { buildReviewPlan, composeMergedRules, selectActiveLanes } from './routing.ts'
 import type {
   DevilReviewOptions,
   DevilVerdict,
   Finding,
   JudgeAdjudication,
+  LaneBundleArtifact,
   LaneExecutionRecord,
   ResolvedFindingDecision,
   ReviewLane,
+  ReviewTaskShard,
 } from './types.ts'
 import {
   evaluateFindingDecision,
@@ -29,7 +32,6 @@ import {
 } from './validate.ts'
 
 const HERE = dirname(fileURLToPath(import.meta.url))
-// Works both from src/ and compiled dist/src/
 const REPO_ROOT = HERE.endsWith(join('dist', 'src')) ? resolve(HERE, '..', '..') : resolve(HERE, '..')
 const PROSECUTOR_SCHEMA = join(REPO_ROOT, 'schemas', 'prosecutor-report.schema.json')
 const JUDGE_SCHEMA = join(REPO_ROOT, 'schemas', 'judge-verdict.schema.json')
@@ -52,6 +54,504 @@ async function runPool<T, R>(
   return results
 }
 
+function buildContextEnvelope(
+  mode: DevilReviewOptions['mode'],
+  workspace: Awaited<ReturnType<typeof prepareReviewWorkspace>>,
+  priorIds: readonly string[],
+) {
+  const mergedRules = composeMergedRules(workspace.baseRulesText, workspace.rulesPath)
+  const rulesSha256 = sha256Text(mergedRules)
+  const contextPayload = {
+    mode,
+    base_sha: workspace.baseSha,
+    head_sha: workspace.headSha,
+    merge_base_sha: workspace.mergeBaseSha,
+    review_tree_sha: workspace.reviewTreeSha,
+    rules_path: workspace.rulesPath,
+    rules_sha256: rulesSha256,
+    changed_paths: workspace.changedPaths,
+    target_only_paths: workspace.targetOnlyPaths,
+    prior_ids: [...priorIds],
+  }
+  const contextSha256 = sha256Text(JSON.stringify(contextPayload))
+  return { mergedRules, rulesSha256, contextPayload, contextSha256 }
+}
+
+export type ReviewPlanSummary = {
+  mode: DevilReviewOptions['mode']
+  base_sha: string
+  head_sha: string
+  merge_base_sha: string
+  review_tree_sha: string
+  rules_path: string | null
+  rules_sha256: string
+  context_sha256: string
+  changed_paths: string[]
+  active_lanes: ReviewLane[]
+}
+
+export async function planDevilReview(options: DevilReviewOptions): Promise<ReviewPlanSummary> {
+  const outputDir = resolve(options.outputDir)
+  const workRoot = join(outputDir, '_work-plan')
+  await mkdir(outputDir, { recursive: true, mode: 0o700 })
+  const priorFindings = options.priorFindings ?? []
+  const workspace = await prepareReviewWorkspace({
+    repoPath: options.repoPath,
+    baseRef: options.baseRef,
+    headRef: options.headRef,
+    workRoot,
+    rulesPath: options.rulesPath,
+    skipMergeTree: options.skipMergeTree,
+  })
+  try {
+    const { rulesSha256, contextSha256 } = buildContextEnvelope(
+      options.mode,
+      workspace,
+      priorFindings.map((p) => p.id),
+    )
+    const activeLanes = selectActiveLanes({
+      changedPaths: workspace.changedPaths,
+      mode: options.mode,
+      hasPrBackground: Boolean(options.prBackground && (options.prBackground.title || options.prBackground.body)),
+      priorFindings,
+    })
+    const summary: ReviewPlanSummary = {
+      mode: options.mode,
+      base_sha: workspace.baseSha,
+      head_sha: workspace.headSha,
+      merge_base_sha: workspace.mergeBaseSha,
+      review_tree_sha: workspace.reviewTreeSha,
+      rules_path: workspace.rulesPath,
+      rules_sha256: rulesSha256,
+      context_sha256: contextSha256,
+      changed_paths: workspace.changedPaths,
+      active_lanes: activeLanes,
+    }
+    await writeFile(join(outputDir, 'plan.json'), JSON.stringify(summary, null, 2) + '\n', { encoding: 'utf8', mode: 0o600 })
+    return summary
+  } finally {
+    await workspace.cleanup()
+  }
+}
+
+async function executeShards(
+  plan: readonly ReviewTaskShard[],
+  workspace: Awaited<ReturnType<typeof prepareReviewWorkspace>>,
+  envCtx: { mergedRules: string; rulesSha256: string; contextSha256: string },
+  options: DevilReviewOptions,
+  workRoot: string,
+  evidenceDir: string,
+): Promise<{ records: LaneExecutionRecord[]; errors: string[] }> {
+  const codexBinary = options.codexBinary || process.env.DEVIL_CI_CODEX_BIN || 'codex'
+  const timeoutMs = options.timeoutMs ?? 600_000
+  const concurrency = options.concurrency ?? 4
+  const beforeFingerprint = await captureWorkspaceFingerprint(workspace.checkoutDir)
+  const errors: string[] = []
+
+  const records = await runPool(plan, concurrency, async (shard): Promise<LaneExecutionRecord> => {
+    const laneStarted = Date.now()
+    const label = `prosecutor-${shard.lane}-s${shard.shardIndex}`
+    const prompt = buildProsecutorPrompt({
+      shard,
+      mode: options.mode,
+      baseSha: workspace.baseSha,
+      headSha: workspace.headSha,
+      mergeBaseSha: workspace.mergeBaseSha,
+      reviewTreeSha: workspace.reviewTreeSha,
+      rulesSha256: envCtx.rulesSha256,
+      contextSha256: envCtx.contextSha256,
+      mergedRules: envCtx.mergedRules,
+      targetOnlyPaths: workspace.targetOnlyPaths,
+      prBackground: options.prBackground,
+    })
+    const outJson = join(evidenceDir, `${label}.report.json`)
+    try {
+      const execResult = await runCodexReadOnly({
+        codexBinary,
+        checkoutDir: workspace.checkoutDir,
+        workDir: join(workRoot, label),
+        schemaPath: PROSECUTOR_SCHEMA,
+        outputJsonPath: outJson,
+        prompt,
+        model: options.prosecutorModel,
+        reasoningEffort: options.prosecutorReasoningEffort ?? 'high',
+        apiKey: options.apiKey,
+        apiBaseUrl: options.apiBaseUrl,
+        timeoutMs,
+        label,
+        extraEnv: options.extraEnv,
+      })
+
+      const afterFingerprint = await captureWorkspaceFingerprint(workspace.checkoutDir)
+      if (!fingerprintsEqual(beforeFingerprint, afterFingerprint)) {
+        throw new Error(`reviewer_modified_checkout: ${label} 越过只读沙箱修改了工作区文件`)
+      }
+
+      const report = validateProsecutorReport(execResult.rawJson, {
+        shard,
+        rulesSha256: envCtx.rulesSha256,
+        contextSha256: envCtx.contextSha256,
+      })
+
+      return {
+        lane: shard.lane,
+        shardIndex: shard.shardIndex,
+        status: report.findings.length > 0 ? 'findings' : 'passed',
+        assignedPaths: shard.assignedPaths,
+        reviewedPaths: report.reviewed_paths,
+        durationMs: Date.now() - laneStarted,
+        usage: execResult.usage,
+        report,
+      }
+    } catch (err: unknown) {
+      const message = err instanceof Error ? err.message : String(err)
+      errors.push(`${label}: ${message}`)
+      return {
+        lane: shard.lane,
+        shardIndex: shard.shardIndex,
+        status: 'failed',
+        assignedPaths: shard.assignedPaths,
+        reviewedPaths: [],
+        durationMs: Date.now() - laneStarted,
+        error: message,
+      }
+    }
+  })
+
+  const postFingerprint = await captureWorkspaceFingerprint(workspace.checkoutDir)
+  if (!fingerprintsEqual(beforeFingerprint, postFingerprint)) {
+    errors.push('reviewer_modified_checkout: 审阅结束后工作区指纹发生变化')
+  }
+
+  return { records, errors }
+}
+
+/**
+ * Runs a single prosecutor lane (used by split GitHub Actions jobs so each lane shows as its own PR check dot).
+ */
+export async function runSingleLane(
+  options: DevilReviewOptions & { onlyLane: ReviewLane },
+): Promise<LaneBundleArtifact> {
+  const started = Date.now()
+  const outputDir = resolve(options.outputDir)
+  const workRoot = join(outputDir, '_work')
+  const evidenceDir = join(outputDir, 'evidence')
+  await Promise.all([
+    mkdir(outputDir, { recursive: true, mode: 0o700 }),
+    mkdir(evidenceDir, { recursive: true, mode: 0o700 }),
+  ])
+
+  const priorFindings = options.priorFindings ?? []
+  const workspace = await prepareReviewWorkspace({
+    repoPath: options.repoPath,
+    baseRef: options.baseRef,
+    headRef: options.headRef,
+    workRoot,
+    rulesPath: options.rulesPath,
+    skipMergeTree: options.skipMergeTree,
+  })
+
+  try {
+    const envCtx = buildContextEnvelope(options.mode, workspace, priorFindings.map((p) => p.id))
+    const fullPlan = buildReviewPlan({
+      changedPaths: workspace.changedPaths,
+      mode: options.mode,
+      hasPrBackground: Boolean(options.prBackground && (options.prBackground.title || options.prBackground.body)),
+      priorFindings,
+      maxPathsPerShard: options.maxPathsPerShard,
+      maxShardsPerLane: options.maxShardsPerLane,
+    })
+    const lanePlan = fullPlan.filter((s) => s.lane === options.onlyLane)
+    const { records, errors } = lanePlan.length > 0
+      ? await executeShards(lanePlan, workspace, envCtx, options, workRoot, evidenceDir)
+      : { records: [], errors: [] }
+
+    const bundle: LaneBundleArtifact = {
+      schema_version: 1,
+      lane: options.onlyLane,
+      mode: options.mode,
+      base_sha: workspace.baseSha,
+      head_sha: workspace.headSha,
+      merge_base_sha: workspace.mergeBaseSha,
+      review_tree_sha: workspace.reviewTreeSha,
+      rules_path: workspace.rulesPath,
+      rules_sha256: envCtx.rulesSha256,
+      context_sha256: envCtx.contextSha256,
+      changed_paths: workspace.changedPaths,
+      target_only_paths: workspace.targetOnlyPaths,
+      shards: records,
+      usage: sumUsage(records.map((r) => r.usage)),
+      errors,
+      duration_ms: Date.now() - started,
+    }
+
+    await Promise.all([
+      writeFile(join(outputDir, `lane-${options.onlyLane}.json`), JSON.stringify(bundle, null, 2) + '\n', { encoding: 'utf8', mode: 0o600 }),
+      writeFile(join(outputDir, 'summary.md'), renderLaneSummary(bundle), { encoding: 'utf8', mode: 0o600 }),
+    ])
+    return bundle
+  } finally {
+    await workspace.cleanup()
+  }
+}
+
+async function runJudgeAndFinalize(params: {
+  started: number
+  outputDir: string
+  workRoot: string
+  evidenceDir: string
+  workspace: Awaited<ReturnType<typeof prepareReviewWorkspace>>
+  envCtx: { mergedRules: string; rulesSha256: string; contextSha256: string }
+  options: DevilReviewOptions
+  laneRecords: LaneExecutionRecord[]
+  errors: string[]
+}): Promise<DevilVerdict> {
+  const { started, outputDir, workRoot, evidenceDir, workspace, envCtx, options, laneRecords, errors } = params
+  const priorFindings = options.priorFindings ?? []
+  const codexBinary = options.codexBinary || process.env.DEVIL_CI_CODEX_BIN || 'codex'
+  const timeoutMs = options.timeoutMs ?? 600_000
+  const beforeFingerprint = await captureWorkspaceFingerprint(workspace.checkoutDir)
+
+  const allFindings: Array<{ lane: ReviewLane; finding: Finding }> = []
+  const seenIds = new Set<string>()
+  for (const record of laneRecords) {
+    if (!record.report) continue
+    for (const finding of record.report.findings) {
+      let id = finding.id
+      if (seenIds.has(id)) {
+        id = `${record.lane}-s${record.shardIndex}-${id}`
+      }
+      seenIds.add(id)
+      allFindings.push({
+        lane: record.lane,
+        finding: id === finding.id ? finding : { ...finding, id },
+      })
+    }
+  }
+
+  const resolvedPriorSet = new Set<string>()
+  for (const record of laneRecords) {
+    if (!record.report) continue
+    for (const res of record.report.prior_resolutions) {
+      if (res.status === 'resolved' || res.status === 'not_applicable') {
+        resolvedPriorSet.add(res.prior_id)
+      }
+    }
+  }
+  const unresolvedPriorIds = priorFindings
+    .map((p) => p.id)
+    .filter((id) => !resolvedPriorSet.has(id))
+
+  const judgeCandidates = allFindings.filter((item) => isCandidateForJudge(item.finding, options.mode))
+  const adjudicationMap = new Map<string, JudgeAdjudication>()
+  let judgeUsage: TokenUsage | undefined
+
+  if (judgeCandidates.length > 0) {
+    const judgePrompt = buildJudgePrompt({
+      mode: options.mode,
+      baseSha: workspace.baseSha,
+      headSha: workspace.headSha,
+      mergeBaseSha: workspace.mergeBaseSha,
+      rulesSha256: envCtx.rulesSha256,
+      contextSha256: envCtx.contextSha256,
+      mergedRules: envCtx.mergedRules,
+      candidates: judgeCandidates,
+    })
+    const judgeOutJson = join(evidenceDir, 'judge.report.json')
+    try {
+      const judgeExec = await runCodexReadOnly({
+        codexBinary,
+        checkoutDir: workspace.checkoutDir,
+        workDir: join(workRoot, 'judge'),
+        schemaPath: JUDGE_SCHEMA,
+        outputJsonPath: judgeOutJson,
+        prompt: judgePrompt,
+        model: options.judgeModel ?? options.prosecutorModel,
+        reasoningEffort: options.judgeReasoningEffort ?? 'high',
+        apiKey: options.apiKey,
+        apiBaseUrl: options.apiBaseUrl,
+        timeoutMs,
+        label: 'judge',
+        extraEnv: options.extraEnv,
+      })
+      judgeUsage = judgeExec.usage
+
+      const postJudgeFingerprint = await captureWorkspaceFingerprint(workspace.checkoutDir)
+      if (!fingerprintsEqual(beforeFingerprint, postJudgeFingerprint)) {
+        throw new Error('reviewer_modified_checkout: 二审法官越过只读沙箱修改了工作区文件')
+      }
+
+      const validatedJudge = validateJudgeReport(judgeExec.rawJson, {
+        rulesSha256: envCtx.rulesSha256,
+        contextSha256: envCtx.contextSha256,
+        candidateIds: judgeCandidates.map((c) => c.finding.id),
+      })
+      for (const adj of validatedJudge.adjudications) {
+        adjudicationMap.set(adj.finding_id, adj)
+      }
+    } catch (err: unknown) {
+      const message = err instanceof Error ? err.message : String(err)
+      errors.push(`judge: ${message}`)
+    }
+  }
+
+  const blockingFindings: ResolvedFindingDecision[] = []
+  const advisoryFindings: ResolvedFindingDecision[] = []
+  const dismissedFindings: ResolvedFindingDecision[] = []
+
+  for (const item of allFindings) {
+    const adj = adjudicationMap.get(item.finding.id) ?? null
+    const evaluated = evaluateFindingDecision(item, adj, options.mode)
+    if (evaluated.blocking) {
+      blockingFindings.push(evaluated)
+    } else if (adj?.verdict === 'dismiss') {
+      dismissedFindings.push(evaluated)
+    } else {
+      advisoryFindings.push(evaluated)
+    }
+  }
+
+  blockingFindings.sort((a, b) => (
+    (a.adjudication?.final_priority ?? a.finding.priority) - (b.adjudication?.final_priority ?? b.finding.priority)
+    || a.finding.path.localeCompare(b.finding.path)
+    || a.finding.line - b.finding.line
+  ))
+
+  const conclusion = errors.length > 0
+    ? 'error'
+    : blockingFindings.length > 0
+      ? 'blocked'
+      : 'pass'
+
+  const totalUsage = sumUsage([...laneRecords.map((l) => l.usage), judgeUsage])
+
+  const verdict: DevilVerdict = {
+    schema_version: 1,
+    conclusion,
+    mode: options.mode,
+    base_sha: workspace.baseSha,
+    head_sha: workspace.headSha,
+    merge_base_sha: workspace.mergeBaseSha,
+    review_tree_sha: workspace.reviewTreeSha,
+    rules_path: workspace.rulesPath,
+    rules_sha256: envCtx.rulesSha256,
+    context_sha256: envCtx.contextSha256,
+    changed_paths: workspace.changedPaths,
+    target_only_paths: workspace.targetOnlyPaths,
+    lanes: laneRecords,
+    ...(judgeUsage ? { judge_usage: judgeUsage } : {}),
+    total_usage: totalUsage,
+    blocking_findings: blockingFindings,
+    advisory_findings: advisoryFindings,
+    dismissed_findings: dismissedFindings,
+    unresolved_prior_ids: unresolvedPriorIds,
+    errors,
+    duration_ms: Date.now() - started,
+  }
+
+  await persistOutputs(outputDir, verdict)
+  return verdict
+}
+
+async function collectLaneJsonFiles(rootDir: string): Promise<string[]> {
+  const found: string[] = []
+  async function walk(dir: string): Promise<void> {
+    const entries = await readdir(dir, { withFileTypes: true }).catch(() => [])
+    for (const entry of entries) {
+      const full = join(dir, entry.name)
+      if (entry.isDirectory()) {
+        await walk(full)
+      } else if (entry.isFile() && /^lane-(?:correctness|test-audit|contract-fact|security-cost)\.json$/.test(entry.name)) {
+        found.push(full)
+      }
+    }
+  }
+  await walk(resolve(rootDir))
+  return found.sort()
+}
+
+/**
+ * Aggregates artifacts from independently executed lane jobs, runs Layer 2 Judge, and enforces final gate.
+ */
+export async function runJudgeFromLanes(
+  options: DevilReviewOptions & { lanesDir: string },
+): Promise<DevilVerdict> {
+  const started = Date.now()
+  const outputDir = resolve(options.outputDir)
+  const workRoot = join(outputDir, '_work')
+  const evidenceDir = join(outputDir, 'evidence')
+  await Promise.all([
+    mkdir(outputDir, { recursive: true, mode: 0o700 }),
+    mkdir(evidenceDir, { recursive: true, mode: 0o700 }),
+  ])
+
+  const priorFindings = options.priorFindings ?? []
+  const workspace = await prepareReviewWorkspace({
+    repoPath: options.repoPath,
+    baseRef: options.baseRef,
+    headRef: options.headRef,
+    workRoot,
+    rulesPath: options.rulesPath,
+    skipMergeTree: options.skipMergeTree,
+  })
+
+  try {
+    const envCtx = buildContextEnvelope(options.mode, workspace, priorFindings.map((p) => p.id))
+    const expectedLanes = selectActiveLanes({
+      changedPaths: workspace.changedPaths,
+      mode: options.mode,
+      hasPrBackground: Boolean(options.prBackground && (options.prBackground.title || options.prBackground.body)),
+      priorFindings,
+    })
+
+    const files = await collectLaneJsonFiles(options.lanesDir)
+    const bundlesByLane = new Map<ReviewLane, LaneBundleArtifact>()
+    const errors: string[] = []
+
+    for (const file of files) {
+      try {
+        const parsed = JSON.parse(await readFile(file, 'utf8')) as LaneBundleArtifact
+        if (parsed.schema_version !== 1 || !parsed.lane) {
+          errors.push(`invalid_lane_artifact: ${file}`)
+          continue
+        }
+        if (parsed.rules_sha256 !== envCtx.rulesSha256 || parsed.context_sha256 !== envCtx.contextSha256) {
+          errors.push(`lane_fingerprint_mismatch: ${parsed.lane} 产物与本轮上下文指纹不匹配`)
+          continue
+        }
+        bundlesByLane.set(parsed.lane, parsed)
+      } catch (err: unknown) {
+        errors.push(`invalid_lane_artifact: ${file} (${err instanceof Error ? err.message : String(err)})`)
+      }
+    }
+
+    const laneRecords: LaneExecutionRecord[] = []
+    for (const lane of expectedLanes) {
+      const bundle = bundlesByLane.get(lane)
+      if (!bundle) {
+        errors.push(`missing_lane_artifact: 缺少预期通道 ${lane} 的审阅产物（Fail-Closed）`)
+        continue
+      }
+      laneRecords.push(...bundle.shards)
+      errors.push(...bundle.errors)
+    }
+
+    return await runJudgeAndFinalize({
+      started,
+      outputDir,
+      workRoot,
+      evidenceDir,
+      workspace,
+      envCtx,
+      options,
+      laneRecords,
+      errors,
+    })
+  } finally {
+    await workspace.cleanup()
+  }
+}
+
 export async function runDevilReview(options: DevilReviewOptions): Promise<DevilVerdict> {
   const started = Date.now()
   const outputDir = resolve(options.outputDir)
@@ -63,10 +563,6 @@ export async function runDevilReview(options: DevilReviewOptions): Promise<Devil
   ])
 
   const priorFindings = options.priorFindings ?? []
-  const codexBinary = options.codexBinary || process.env.DEVIL_CI_CODEX_BIN || 'codex'
-  const timeoutMs = options.timeoutMs ?? 600_000
-  const concurrency = options.concurrency ?? 4
-
   const workspace = await prepareReviewWorkspace({
     repoPath: options.repoPath,
     baseRef: options.baseRef,
@@ -77,25 +573,10 @@ export async function runDevilReview(options: DevilReviewOptions): Promise<Devil
   })
 
   try {
-    const mergedRules = composeMergedRules(workspace.baseRulesText, workspace.rulesPath)
-    const rulesSha256 = sha256Text(mergedRules)
-    const contextPayload = {
-      mode: options.mode,
-      base_sha: workspace.baseSha,
-      head_sha: workspace.headSha,
-      merge_base_sha: workspace.mergeBaseSha,
-      review_tree_sha: workspace.reviewTreeSha,
-      rules_path: workspace.rulesPath,
-      rules_sha256: rulesSha256,
-      changed_paths: workspace.changedPaths,
-      target_only_paths: workspace.targetOnlyPaths,
-      prior_ids: priorFindings.map((p) => p.id),
-    }
-    const contextSha256 = sha256Text(JSON.stringify(contextPayload))
-
+    const envCtx = buildContextEnvelope(options.mode, workspace, priorFindings.map((p) => p.id))
     await writeFile(
       join(outputDir, 'context.json'),
-      JSON.stringify({ ...contextPayload, context_sha256: contextSha256 }, null, 2) + '\n',
+      JSON.stringify({ ...envCtx.contextPayload, context_sha256: envCtx.contextSha256 }, null, 2) + '\n',
       { encoding: 'utf8', mode: 0o600 },
     )
 
@@ -118,11 +599,12 @@ export async function runDevilReview(options: DevilReviewOptions): Promise<Devil
         merge_base_sha: workspace.mergeBaseSha,
         review_tree_sha: workspace.reviewTreeSha,
         rules_path: workspace.rulesPath,
-        rules_sha256: rulesSha256,
-        context_sha256: contextSha256,
+        rules_sha256: envCtx.rulesSha256,
+        context_sha256: envCtx.contextSha256,
         changed_paths: workspace.changedPaths,
         target_only_paths: workspace.targetOnlyPaths,
         lanes: [],
+        total_usage: sumUsage([]),
         blocking_findings: [],
         advisory_findings: [],
         dismissed_findings: [],
@@ -134,225 +616,18 @@ export async function runDevilReview(options: DevilReviewOptions): Promise<Devil
       return verdict
     }
 
-    const beforeFingerprint = await captureWorkspaceFingerprint(workspace.checkoutDir)
-    const errors: string[] = []
-
-    // Layer 1: Parallel read-only prosecutor shards.
-    const laneRecords = await runPool(plan, concurrency, async (shard): Promise<LaneExecutionRecord> => {
-      const laneStarted = Date.now()
-      const label = `prosecutor-${shard.lane}-s${shard.shardIndex}`
-      const prompt = buildProsecutorPrompt({
-        shard,
-        mode: options.mode,
-        baseSha: workspace.baseSha,
-        headSha: workspace.headSha,
-        mergeBaseSha: workspace.mergeBaseSha,
-        reviewTreeSha: workspace.reviewTreeSha,
-        rulesSha256,
-        contextSha256,
-        mergedRules,
-        targetOnlyPaths: workspace.targetOnlyPaths,
-        prBackground: options.prBackground,
-      })
-      const outJson = join(evidenceDir, `${label}.report.json`)
-      try {
-        const execResult = await runCodexReadOnly({
-          codexBinary,
-          checkoutDir: workspace.checkoutDir,
-          workDir: join(workRoot, label),
-          schemaPath: PROSECUTOR_SCHEMA,
-          outputJsonPath: outJson,
-          prompt,
-          model: options.prosecutorModel,
-          reasoningEffort: options.prosecutorReasoningEffort ?? 'high',
-          apiKey: options.apiKey,
-          apiBaseUrl: options.apiBaseUrl,
-          timeoutMs,
-          label,
-          extraEnv: options.extraEnv,
-        })
-
-        // Anti-tamper check right after execution.
-        const afterFingerprint = await captureWorkspaceFingerprint(workspace.checkoutDir)
-        if (!fingerprintsEqual(beforeFingerprint, afterFingerprint)) {
-          throw new Error(`reviewer_modified_checkout: ${label} 越过只读沙箱修改了工作区文件`)
-        }
-
-        const report = validateProsecutorReport(execResult.rawJson, {
-          shard,
-          rulesSha256,
-          contextSha256,
-        })
-
-        return {
-          lane: shard.lane,
-          shardIndex: shard.shardIndex,
-          status: report.findings.length > 0 ? 'findings' : 'passed',
-          assignedPaths: shard.assignedPaths,
-          reviewedPaths: report.reviewed_paths,
-          durationMs: Date.now() - laneStarted,
-          report,
-        }
-      } catch (err: unknown) {
-        const message = err instanceof Error ? err.message : String(err)
-        errors.push(`${label}: ${message}`)
-        return {
-          lane: shard.lane,
-          shardIndex: shard.shardIndex,
-          status: 'failed',
-          assignedPaths: shard.assignedPaths,
-          reviewedPaths: [],
-          durationMs: Date.now() - laneStarted,
-          error: message,
-        }
-      }
-    })
-
-    // Final workspace integrity verification across all parallel shards.
-    const postLayer1Fingerprint = await captureWorkspaceFingerprint(workspace.checkoutDir)
-    if (!fingerprintsEqual(beforeFingerprint, postLayer1Fingerprint)) {
-      errors.push('reviewer_modified_checkout: Layer 1 审阅结束后工作区指纹发生变化')
-    }
-
-    // Collect findings from all succeeded shards (dedup IDs if multiple shards somehow collided).
-    const allFindings: Array<{ lane: ReviewLane; finding: Finding }> = []
-    const seenIds = new Set<string>()
-    for (const record of laneRecords) {
-      if (!record.report) continue
-      for (const finding of record.report.findings) {
-        let id = finding.id
-        if (seenIds.has(id)) {
-          id = `${record.lane}-s${record.shardIndex}-${id}`
-        }
-        seenIds.add(id)
-        allFindings.push({
-          lane: record.lane,
-          finding: id === finding.id ? finding : { ...finding, id },
-        })
-      }
-    }
-
-    // Check unresolved prior IDs across lanes.
-    const resolvedPriorSet = new Set<string>()
-    for (const record of laneRecords) {
-      if (!record.report) continue
-      for (const res of record.report.prior_resolutions) {
-        if (res.status === 'resolved' || res.status === 'not_applicable') {
-          resolvedPriorSet.add(res.prior_id)
-        }
-      }
-    }
-    const unresolvedPriorIds = priorFindings
-      .map((p) => p.id)
-      .filter((id) => !resolvedPriorSet.has(id))
-
-    // Layer 2: Independent Adjudicator / Judge for blocking candidates.
-    const judgeCandidates = allFindings.filter((item) => isCandidateForJudge(item.finding, options.mode))
-    const adjudicationMap = new Map<string, JudgeAdjudication>()
-
-    if (judgeCandidates.length > 0) {
-      const judgePrompt = buildJudgePrompt({
-        mode: options.mode,
-        baseSha: workspace.baseSha,
-        headSha: workspace.headSha,
-        mergeBaseSha: workspace.mergeBaseSha,
-        rulesSha256,
-        contextSha256,
-        mergedRules,
-        candidates: judgeCandidates,
-      })
-      const judgeOutJson = join(evidenceDir, 'judge.report.json')
-      try {
-        const judgeExec = await runCodexReadOnly({
-          codexBinary,
-          checkoutDir: workspace.checkoutDir,
-          workDir: join(workRoot, 'judge'),
-          schemaPath: JUDGE_SCHEMA,
-          outputJsonPath: judgeOutJson,
-          prompt: judgePrompt,
-          model: options.judgeModel ?? options.prosecutorModel,
-          reasoningEffort: options.judgeReasoningEffort ?? 'high',
-          apiKey: options.apiKey,
-          apiBaseUrl: options.apiBaseUrl,
-          timeoutMs,
-          label: 'judge',
-          extraEnv: options.extraEnv,
-        })
-
-        const postJudgeFingerprint = await captureWorkspaceFingerprint(workspace.checkoutDir)
-        if (!fingerprintsEqual(beforeFingerprint, postJudgeFingerprint)) {
-          throw new Error('reviewer_modified_checkout: 二审法官越过只读沙箱修改了工作区文件')
-        }
-
-        const validatedJudge = validateJudgeReport(judgeExec.rawJson, {
-          rulesSha256,
-          contextSha256,
-          candidateIds: judgeCandidates.map((c) => c.finding.id),
-        })
-        for (const adj of validatedJudge.adjudications) {
-          adjudicationMap.set(adj.finding_id, adj)
-        }
-      } catch (err: unknown) {
-        const message = err instanceof Error ? err.message : String(err)
-        errors.push(`judge: ${message}`)
-        // Fail-closed: judge failure leaves adjudicationMap empty so P0/P1/nightmare-P2 candidates still BLOCK.
-      }
-    }
-
-    const blockingFindings: ResolvedFindingDecision[] = []
-    const advisoryFindings: ResolvedFindingDecision[] = []
-    const dismissedFindings: ResolvedFindingDecision[] = []
-
-    for (const item of allFindings) {
-      const adj = adjudicationMap.get(item.finding.id) ?? null
-      const evaluated = evaluateFindingDecision(item, adj, options.mode)
-      if (evaluated.blocking) {
-        blockingFindings.push(evaluated)
-      } else if (adj?.verdict === 'dismiss') {
-        dismissedFindings.push(evaluated)
-      } else {
-        advisoryFindings.push(evaluated)
-      }
-    }
-
-    // Sort blocking findings by severity (P0 first) then path/line.
-    blockingFindings.sort((a, b) => (
-      (a.adjudication?.final_priority ?? a.finding.priority) - (b.adjudication?.final_priority ?? b.finding.priority)
-      || a.finding.path.localeCompare(b.finding.path)
-      || a.finding.line - b.finding.line
-    ))
-
-    // Conclusion priority: fail-closed on execution errors OR blocking findings.
-    const conclusion = errors.length > 0
-      ? 'error'
-      : blockingFindings.length > 0
-        ? 'blocked'
-        : 'pass'
-
-    const verdict: DevilVerdict = {
-      schema_version: 1,
-      conclusion,
-      mode: options.mode,
-      base_sha: workspace.baseSha,
-      head_sha: workspace.headSha,
-      merge_base_sha: workspace.mergeBaseSha,
-      review_tree_sha: workspace.reviewTreeSha,
-      rules_path: workspace.rulesPath,
-      rules_sha256: rulesSha256,
-      context_sha256: contextSha256,
-      changed_paths: workspace.changedPaths,
-      target_only_paths: workspace.targetOnlyPaths,
-      lanes: laneRecords,
-      blocking_findings: blockingFindings,
-      advisory_findings: advisoryFindings,
-      dismissed_findings: dismissedFindings,
-      unresolved_prior_ids: unresolvedPriorIds,
+    const { records, errors } = await executeShards(plan, workspace, envCtx, options, workRoot, evidenceDir)
+    return await runJudgeAndFinalize({
+      started,
+      outputDir,
+      workRoot,
+      evidenceDir,
+      workspace,
+      envCtx,
+      options,
+      laneRecords: records,
       errors,
-      duration_ms: Date.now() - started,
-    }
-
-    await persistOutputs(outputDir, verdict)
-    return verdict
+    })
   } finally {
     await workspace.cleanup()
   }

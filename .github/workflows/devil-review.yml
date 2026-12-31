@@ -1,4 +1,4 @@
-name: Devil CI Review
+name: Devil CI
 
 on:
   workflow_call:
@@ -44,10 +44,10 @@ on:
         type: string
         default: main
       timeout_minutes:
-        description: "Job timeout in minutes"
+        description: "Per-job timeout in minutes"
         required: false
         type: number
-        default: 20
+        default: 15
       max_paths_per_shard:
         description: "Maximum files per prosecutor shard before auto-sharding"
         required: false
@@ -59,7 +59,7 @@ on:
         type: number
         default: 4
       concurrency:
-        description: "Max concurrent Codex prosecutor invocations"
+        description: "Max concurrent shards inside a single lane job"
         required: false
         type: number
         default: 4
@@ -77,13 +77,20 @@ permissions:
   pull-requests: write
 
 jobs:
-  devil-review:
+  plan:
+    name: "魔鬼审阅 · 1. 路由规划与旧债拉取"
     if: >-
       github.event_name == 'pull_request'
       && github.event.pull_request.draft == false
       && github.event.pull_request.head.repo.full_name == github.repository
     runs-on: ubuntu-latest
-    timeout-minutes: ${{ inputs.timeout_minutes }}
+    timeout-minutes: 5
+    outputs:
+      run_correctness: ${{ steps.plan.outputs.run_correctness }}
+      run_test_audit: ${{ steps.plan.outputs.run_test_audit }}
+      run_contract_fact: ${{ steps.plan.outputs.run_contract_fact }}
+      run_security_cost: ${{ steps.plan.outputs.run_security_cost }}
+      override_active: ${{ steps.override.outputs.active }}
     steps:
       - name: Check devil-override label
         id: override
@@ -95,7 +102,7 @@ jobs:
             echo "active=false" >> "$GITHUB_OUTPUT"
           fi
 
-      - name: Checkout target repository (full history for merge-tree & base rules)
+      - name: Checkout target repo & devil-ci engine
         uses: actions/checkout@v4
         with:
           path: target-repo
@@ -119,37 +126,318 @@ jobs:
           token: ${{ secrets.DEVIL_CI_CHECKOUT_TOKEN || github.token }}
           persist-credentials: false
 
-      - name: Setup Node 22
+      - name: Setup Node & Build engine
         uses: actions/setup-node@v4
         with:
           node-version: "22"
 
-      - name: Build devil-ci engine
+      - run: npm ci --ignore-scripts && npm run build
         working-directory: devil-ci-engine
-        run: |
-          npm ci --ignore-scripts
-          npm run build
 
-      - name: Install @openai/codex CLI
-        run: npm install -g "@openai/codex@${{ inputs.codex_version }}" && codex --version
-
-      - name: Fetch prior Devil CI PR comment (cross-round debt tracking)
+      - name: Fetch prior unresolved findings from PR comments
         env:
           GH_TOKEN: ${{ github.token }}
         shell: bash
         run: |
           set -euo pipefail
-          mkdir -p "${RUNNER_TEMP}/devil-ci"
+          mkdir -p "${RUNNER_TEMP}/devil-plan"
           gh api --paginate \
             "repos/${GITHUB_REPOSITORY}/issues/${{ github.event.pull_request.number }}/comments" \
             --jq '[.[] | select(.body | contains("<!-- devil-ci:state:v1"))] | last | .body // ""' \
-            > "${RUNNER_TEMP}/devil-ci/prior-comment.md" || true
+            > "${RUNNER_TEMP}/devil-plan/prior-comment.md" || true
           node devil-ci-engine/dist/src/cli.js extract-priors \
-            --input "${RUNNER_TEMP}/devil-ci/prior-comment.md" \
-            --output "${RUNNER_TEMP}/devil-ci/priors.json"
+            --input "${RUNNER_TEMP}/devil-plan/prior-comment.md" \
+            --output "${RUNNER_TEMP}/devil-plan/priors.json"
 
-      - name: Run Devil CI Review
-        id: review
+      - name: Compute active review lanes
+        id: plan
+        shell: bash
+        run: |
+          set -euo pipefail
+          PLAN_JSON=$(node devil-ci-engine/dist/src/cli.js plan \
+            --repo "${GITHUB_WORKSPACE}/target-repo" \
+            --base "${{ github.event.pull_request.base.sha }}" \
+            --head "${{ github.event.pull_request.head.sha }}" \
+            --output "${RUNNER_TEMP}/devil-plan" \
+            --mode "${{ inputs.mode }}" \
+            --rules-path "${{ inputs.rules_path }}" \
+            --pr-event "${GITHUB_EVENT_PATH}" \
+            --prior-findings "${RUNNER_TEMP}/devil-plan/priors.json")
+          echo "$PLAN_JSON" | node -e '
+            const fs = require("node:fs");
+            const plan = JSON.parse(fs.readFileSync(0, "utf8"));
+            const set = new Set(plan.active_lanes || []);
+            const out = process.env.GITHUB_OUTPUT;
+            fs.appendFileSync(out, `run_correctness=${set.has("correctness")}\n`);
+            fs.appendFileSync(out, `run_test_audit=${set.has("test-audit")}\n`);
+            fs.appendFileSync(out, `run_contract_fact=${set.has("contract-fact")}\n`);
+            fs.appendFileSync(out, `run_security_cost=${set.has("security-cost")}\n`);
+            const summary = [
+              "## Devil CI 审阅计划",
+              `- **模式**：\`${plan.mode}\` | **变更文件**：${plan.changed_paths.length} 个`,
+              `- **规则基线**：${plan.rules_path ? `\`${plan.rules_path}\` (base)` : "仅内置铁律"} · \`${plan.rules_sha256.slice(0, 12)}\``,
+              `- **激活通道**：${plan.active_lanes.map((l) => `\`${l}\``).join("、") || "无"}`,
+            ].join("\n") + "\n";
+            fs.appendFileSync(process.env.GITHUB_STEP_SUMMARY, summary);
+          '
+
+      - name: Upload priors artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: devil-ci-priors-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/devil-plan/priors.json
+          retention-days: 7
+
+  lane-correctness:
+    name: "魔鬼审阅 · 2. 逻辑与并发 (Correctness)"
+    needs: plan
+    if: needs.plan.outputs.run_correctness == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: ${{ inputs.timeout_minutes }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: target-repo
+          fetch-depth: 0
+          persist-credentials: false
+      - run: git -C target-repo fetch --no-tags origin "${{ github.event.pull_request.base.sha }}" "${{ github.event.pull_request.head.sha }}"
+      - uses: actions/checkout@v4
+        with:
+          repository: starcloud530/devil-ci
+          ref: ${{ inputs.devil_ci_ref }}
+          path: devil-ci-engine
+          token: ${{ secrets.DEVIL_CI_CHECKOUT_TOKEN || github.token }}
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - run: npm ci --ignore-scripts && npm run build
+        working-directory: devil-ci-engine
+      - run: npm install -g "@openai/codex@${{ inputs.codex_version }}"
+      - uses: actions/download-artifact@v4
+        with:
+          name: devil-ci-priors-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/devil-priors
+      - name: Run Correctness Prosecutor
+        env:
+          OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
+          OPENAI_BASE_URL: ${{ secrets.OPENAI_BASE_URL }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          ARGS=(lane --lane correctness --repo "${GITHUB_WORKSPACE}/target-repo" --base "${{ github.event.pull_request.base.sha }}" --head "${{ github.event.pull_request.head.sha }}" --output "${RUNNER_TEMP}/lane-out" --mode "${{ inputs.mode }}" --rules-path "${{ inputs.rules_path }}" --pr-event "${GITHUB_EVENT_PATH}" --prior-findings "${RUNNER_TEMP}/devil-priors/priors.json" --prosecutor-effort "${{ inputs.prosecutor_effort }}" --max-paths-per-shard "${{ inputs.max_paths_per_shard }}" --max-shards "${{ inputs.max_shards }}" --concurrency "${{ inputs.concurrency }}")
+          [ -n "${{ inputs.prosecutor_model }}" ] && ARGS+=(--prosecutor-model "${{ inputs.prosecutor_model }}")
+          node devil-ci-engine/dist/src/cli.js "${ARGS[@]}"
+      - name: Write Step Summary
+        if: always()
+        shell: bash
+        run: '[ -f "${RUNNER_TEMP}/lane-out/summary.md" ] && cat "${RUNNER_TEMP}/lane-out/summary.md" >> "$GITHUB_STEP_SUMMARY" || true'
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: devil-ci-lane-correctness-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/lane-out
+          if-no-files-found: ignore
+          retention-days: 7
+
+  lane-test-audit:
+    name: "魔鬼审阅 · 3. 测试打假 (Test Audit)"
+    needs: plan
+    if: needs.plan.outputs.run_test_audit == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: ${{ inputs.timeout_minutes }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: target-repo
+          fetch-depth: 0
+          persist-credentials: false
+      - run: git -C target-repo fetch --no-tags origin "${{ github.event.pull_request.base.sha }}" "${{ github.event.pull_request.head.sha }}"
+      - uses: actions/checkout@v4
+        with:
+          repository: starcloud530/devil-ci
+          ref: ${{ inputs.devil_ci_ref }}
+          path: devil-ci-engine
+          token: ${{ secrets.DEVIL_CI_CHECKOUT_TOKEN || github.token }}
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - run: npm ci --ignore-scripts && npm run build
+        working-directory: devil-ci-engine
+      - run: npm install -g "@openai/codex@${{ inputs.codex_version }}"
+      - uses: actions/download-artifact@v4
+        with:
+          name: devil-ci-priors-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/devil-priors
+      - name: Run Test-Audit Prosecutor
+        env:
+          OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
+          OPENAI_BASE_URL: ${{ secrets.OPENAI_BASE_URL }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          ARGS=(lane --lane test-audit --repo "${GITHUB_WORKSPACE}/target-repo" --base "${{ github.event.pull_request.base.sha }}" --head "${{ github.event.pull_request.head.sha }}" --output "${RUNNER_TEMP}/lane-out" --mode "${{ inputs.mode }}" --rules-path "${{ inputs.rules_path }}" --pr-event "${GITHUB_EVENT_PATH}" --prior-findings "${RUNNER_TEMP}/devil-priors/priors.json" --prosecutor-effort "${{ inputs.prosecutor_effort }}" --max-paths-per-shard "${{ inputs.max_paths_per_shard }}" --max-shards "${{ inputs.max_shards }}" --concurrency "${{ inputs.concurrency }}")
+          [ -n "${{ inputs.prosecutor_model }}" ] && ARGS+=(--prosecutor-model "${{ inputs.prosecutor_model }}")
+          node devil-ci-engine/dist/src/cli.js "${ARGS[@]}"
+      - name: Write Step Summary
+        if: always()
+        shell: bash
+        run: '[ -f "${RUNNER_TEMP}/lane-out/summary.md" ] && cat "${RUNNER_TEMP}/lane-out/summary.md" >> "$GITHUB_STEP_SUMMARY" || true'
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: devil-ci-lane-test-audit-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/lane-out
+          if-no-files-found: ignore
+          retention-days: 7
+
+  lane-contract-fact:
+    name: "魔鬼审阅 · 4. 契约与事实核查 (Fact Audit)"
+    needs: plan
+    if: needs.plan.outputs.run_contract_fact == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: ${{ inputs.timeout_minutes }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: target-repo
+          fetch-depth: 0
+          persist-credentials: false
+      - run: git -C target-repo fetch --no-tags origin "${{ github.event.pull_request.base.sha }}" "${{ github.event.pull_request.head.sha }}"
+      - uses: actions/checkout@v4
+        with:
+          repository: starcloud530/devil-ci
+          ref: ${{ inputs.devil_ci_ref }}
+          path: devil-ci-engine
+          token: ${{ secrets.DEVIL_CI_CHECKOUT_TOKEN || github.token }}
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - run: npm ci --ignore-scripts && npm run build
+        working-directory: devil-ci-engine
+      - run: npm install -g "@openai/codex@${{ inputs.codex_version }}"
+      - uses: actions/download-artifact@v4
+        with:
+          name: devil-ci-priors-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/devil-priors
+      - name: Run Contract-Fact Prosecutor
+        env:
+          OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
+          OPENAI_BASE_URL: ${{ secrets.OPENAI_BASE_URL }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          ARGS=(lane --lane contract-fact --repo "${GITHUB_WORKSPACE}/target-repo" --base "${{ github.event.pull_request.base.sha }}" --head "${{ github.event.pull_request.head.sha }}" --output "${RUNNER_TEMP}/lane-out" --mode "${{ inputs.mode }}" --rules-path "${{ inputs.rules_path }}" --pr-event "${GITHUB_EVENT_PATH}" --prior-findings "${RUNNER_TEMP}/devil-priors/priors.json" --prosecutor-effort "${{ inputs.prosecutor_effort }}" --max-paths-per-shard "${{ inputs.max_paths_per_shard }}" --max-shards "${{ inputs.max_shards }}" --concurrency "${{ inputs.concurrency }}")
+          [ -n "${{ inputs.prosecutor_model }}" ] && ARGS+=(--prosecutor-model "${{ inputs.prosecutor_model }}")
+          node devil-ci-engine/dist/src/cli.js "${ARGS[@]}"
+      - name: Write Step Summary
+        if: always()
+        shell: bash
+        run: '[ -f "${RUNNER_TEMP}/lane-out/summary.md" ] && cat "${RUNNER_TEMP}/lane-out/summary.md" >> "$GITHUB_STEP_SUMMARY" || true'
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: devil-ci-lane-contract-fact-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/lane-out
+          if-no-files-found: ignore
+          retention-days: 7
+
+  lane-security-cost:
+    name: "魔鬼审阅 · 5. 安全与成本 (Security & Cost)"
+    needs: plan
+    if: needs.plan.outputs.run_security_cost == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: ${{ inputs.timeout_minutes }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: target-repo
+          fetch-depth: 0
+          persist-credentials: false
+      - run: git -C target-repo fetch --no-tags origin "${{ github.event.pull_request.base.sha }}" "${{ github.event.pull_request.head.sha }}"
+      - uses: actions/checkout@v4
+        with:
+          repository: starcloud530/devil-ci
+          ref: ${{ inputs.devil_ci_ref }}
+          path: devil-ci-engine
+          token: ${{ secrets.DEVIL_CI_CHECKOUT_TOKEN || github.token }}
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - run: npm ci --ignore-scripts && npm run build
+        working-directory: devil-ci-engine
+      - run: npm install -g "@openai/codex@${{ inputs.codex_version }}"
+      - uses: actions/download-artifact@v4
+        with:
+          name: devil-ci-priors-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/devil-priors
+      - name: Run Security-Cost Prosecutor
+        env:
+          OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
+          OPENAI_BASE_URL: ${{ secrets.OPENAI_BASE_URL }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          ARGS=(lane --lane security-cost --repo "${GITHUB_WORKSPACE}/target-repo" --base "${{ github.event.pull_request.base.sha }}" --head "${{ github.event.pull_request.head.sha }}" --output "${RUNNER_TEMP}/lane-out" --mode "${{ inputs.mode }}" --rules-path "${{ inputs.rules_path }}" --pr-event "${GITHUB_EVENT_PATH}" --prior-findings "${RUNNER_TEMP}/devil-priors/priors.json" --prosecutor-effort "${{ inputs.prosecutor_effort }}" --max-paths-per-shard "${{ inputs.max_paths_per_shard }}" --max-shards "${{ inputs.max_shards }}" --concurrency "${{ inputs.concurrency }}")
+          [ -n "${{ inputs.prosecutor_model }}" ] && ARGS+=(--prosecutor-model "${{ inputs.prosecutor_model }}")
+          node devil-ci-engine/dist/src/cli.js "${ARGS[@]}"
+      - name: Write Step Summary
+        if: always()
+        shell: bash
+        run: '[ -f "${RUNNER_TEMP}/lane-out/summary.md" ] && cat "${RUNNER_TEMP}/lane-out/summary.md" >> "$GITHUB_STEP_SUMMARY" || true'
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: devil-ci-lane-security-cost-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/lane-out
+          if-no-files-found: ignore
+          retention-days: 7
+
+  judge:
+    name: "魔鬼裁决 · 6. 法官二审、费用账单与总门禁"
+    needs: [plan, lane-correctness, lane-test-audit, lane-contract-fact, lane-security-cost]
+    if: >-
+      always()
+      && needs.plan.result == 'success'
+      && github.event_name == 'pull_request'
+      && github.event.pull_request.draft == false
+      && github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-latest
+    timeout-minutes: ${{ inputs.timeout_minutes }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: target-repo
+          fetch-depth: 0
+          persist-credentials: false
+      - run: git -C target-repo fetch --no-tags origin "${{ github.event.pull_request.base.sha }}" "${{ github.event.pull_request.head.sha }}"
+      - uses: actions/checkout@v4
+        with:
+          repository: starcloud530/devil-ci
+          ref: ${{ inputs.devil_ci_ref }}
+          path: devil-ci-engine
+          token: ${{ secrets.DEVIL_CI_CHECKOUT_TOKEN || github.token }}
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - run: npm ci --ignore-scripts && npm run build
+        working-directory: devil-ci-engine
+      - run: npm install -g "@openai/codex@${{ inputs.codex_version }}"
+      - uses: actions/download-artifact@v4
+        with:
+          name: devil-ci-priors-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/devil-priors
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: devil-ci-lane-*-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/devil-lanes
+          merge-multiple: false
+      - name: Run Independent Judge & Final Gate
+        id: judge
         continue-on-error: true
         env:
           OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
@@ -157,70 +445,47 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          ARGS=(
-            review
-            --repo "${GITHUB_WORKSPACE}/target-repo"
-            --base "${{ github.event.pull_request.base.sha }}"
-            --head "${{ github.event.pull_request.head.sha }}"
-            --output "${RUNNER_TEMP}/devil-ci/out"
-            --mode "${{ inputs.mode }}"
-            --rules-path "${{ inputs.rules_path }}"
-            --pr-event "${GITHUB_EVENT_PATH}"
-            --prior-findings "${RUNNER_TEMP}/devil-ci/priors.json"
-            --prosecutor-effort "${{ inputs.prosecutor_effort }}"
-            --judge-effort "${{ inputs.judge_effort }}"
-            --max-paths-per-shard "${{ inputs.max_paths_per_shard }}"
-            --max-shards "${{ inputs.max_shards }}"
-            --concurrency "${{ inputs.concurrency }}"
-          )
-          if [ -n "${{ inputs.prosecutor_model }}" ]; then
-            ARGS+=(--prosecutor-model "${{ inputs.prosecutor_model }}")
-          fi
-          if [ -n "${{ inputs.judge_model }}" ]; then
-            ARGS+=(--judge-model "${{ inputs.judge_model }}")
-          fi
+          ARGS=(judge --lanes-dir "${RUNNER_TEMP}/devil-lanes" --repo "${GITHUB_WORKSPACE}/target-repo" --base "${{ github.event.pull_request.base.sha }}" --head "${{ github.event.pull_request.head.sha }}" --output "${RUNNER_TEMP}/devil-verdict" --mode "${{ inputs.mode }}" --rules-path "${{ inputs.rules_path }}" --pr-event "${GITHUB_EVENT_PATH}" --prior-findings "${RUNNER_TEMP}/devil-priors/priors.json" --judge-effort "${{ inputs.judge_effort }}")
+          [ -n "${{ inputs.judge_model }}" ] && ARGS+=(--judge-model "${{ inputs.judge_model }}")
+          [ -n "${{ inputs.prosecutor_model }}" ] && ARGS+=(--prosecutor-model "${{ inputs.prosecutor_model }}")
           set +e
           node devil-ci-engine/dist/src/cli.js "${ARGS[@]}"
           RC=$?
           set -e
           echo "exit_code=${RC}" >> "$GITHUB_OUTPUT"
           exit "${RC}"
-
-      - name: Publish Step Summary & PR Comment
+      - name: Publish Unified PR Comment & Step Summary
         if: always()
         env:
           GH_TOKEN: ${{ github.token }}
         shell: bash
         run: |
           set -euo pipefail
-          SUMMARY="${RUNNER_TEMP}/devil-ci/out/summary.md"
+          SUMMARY="${RUNNER_TEMP}/devil-verdict/summary.md"
           if [ ! -f "$SUMMARY" ]; then
-            printf '## 💥 Devil CI 执行异常\n\n未能生成审查报告，请查看 Actions 日志与上传产物。\n' > "$SUMMARY"
+            printf '## 💥 Devil CI 裁决阶段异常\n\n未能生成最终裁决报告，请检查 Actions 日志。\n' > "$SUMMARY"
           fi
           cat "$SUMMARY" >> "$GITHUB_STEP_SUMMARY"
           gh pr comment "${{ github.event.pull_request.number }}" \
             --repo "${GITHUB_REPOSITORY}" \
             --body-file "$SUMMARY" || true
-
-      - name: Upload Devil CI evidence artifacts
+      - uses: actions/upload-artifact@v4
         if: always()
-        uses: actions/upload-artifact@v4
         with:
-          name: devil-ci-evidence-${{ github.run_id }}-${{ github.run_attempt }}
-          path: ${{ runner.temp }}/devil-ci/out
+          name: devil-ci-verdict-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/devil-verdict
           if-no-files-found: ignore
           retention-days: 14
-
-      - name: Enforce blocking gate
+      - name: Enforce Final Blocking Gate
         shell: bash
         run: |
-          RC="${{ steps.review.outputs.exit_code }}"
+          RC="${{ steps.judge.outputs.exit_code }}"
           if [ "$RC" = "0" ]; then
             exit 0
           fi
-          if [ "${{ steps.override.outputs.active }}" = "true" ]; then
-            echo "::warning::Devil CI exited with code ${RC}, bypassed via devil-override label. Audit trail recorded in PR comment."
+          if [ "${{ needs.plan.outputs.override_active }}" = "true" ]; then
+            echo "::warning::Devil CI exited with code ${RC}, bypassed via devil-override label."
             exit 0
           fi
-          echo "::error::Devil CI blocked this PR (exit code ${RC}). Fix all blocking findings or resolve execution errors."
+          echo "::error::Devil CI blocked this PR (exit code ${RC})."
           exit "${RC:-2}"

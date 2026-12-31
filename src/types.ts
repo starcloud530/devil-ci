@@ -1,3 +1,5 @@
+import type { TokenUsage } from './cost.ts'
+
 export type ReviewLane = 'correctness' | 'test-audit' | 'contract-fact' | 'security-cost'
 
 export type DevilMode = 'nightmare' | 'strict'
@@ -103,8 +105,28 @@ export type LaneExecutionRecord = {
   assignedPaths: string[]
   reviewedPaths: string[]
   durationMs: number
+  usage?: TokenUsage
   error?: string
   report?: ProsecutorReport
+}
+
+export type LaneBundleArtifact = {
+  schema_version: 1
+  lane: ReviewLane
+  mode: DevilMode
+  base_sha: string
+  head_sha: string
+  merge_base_sha: string
+  review_tree_sha: string
+  rules_path: string | null
+  rules_sha256: string
+  context_sha256: string
+  changed_paths: string[]
+  target_only_paths: string[]
+  shards: LaneExecutionRecord[]
+  usage: TokenUsage
+  errors: string[]
+  duration_ms: number
 }
 
 export type DevilConclusion = 'pass' | 'blocked' | 'error'
@@ -123,6 +145,8 @@ export type DevilVerdict = {
   changed_paths: string[]
   target_only_paths: string[]
   lanes: LaneExecutionRecord[]
+  judge_usage?: TokenUsage
+  total_usage: TokenUsage
   blocking_findings: ResolvedFindingDecision[]
   advisory_findings: ResolvedFindingDecision[]
   dismissed_findings: ResolvedFindingDecision[]
@@ -152,5 +176,6 @@ export type DevilReviewOptions = {
   maxShardsPerLane?: number
   concurrency?: number
   skipMergeTree?: boolean
+  onlyLane?: ReviewLane
   extraEnv?: Record<string, string>
 }

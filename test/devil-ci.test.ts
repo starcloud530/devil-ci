@@ -7,7 +7,7 @@ import { describe, it } from 'node:test'
 import { fileURLToPath } from 'node:url'
 import { promisify } from 'node:util'
 
-import { runDevilReview } from '../src/engine.ts'
+import { planDevilReview, runDevilReview, runJudgeFromLanes, runSingleLane } from '../src/engine.ts'
 import { isolatedGitEnv } from '../src/git.ts'
 import { extractPriorFindingsFromComment, renderMarkdownReport } from '../src/render.ts'
 import { partitionPaths, selectActiveLanes } from '../src/routing.ts'
@@ -309,6 +309,79 @@ describe('Devil CI end-to-end invariants', () => {
     } finally {
       await repo.cleanup()
       await rm(outDir, { recursive: true, force: true })
+    }
+  })
+
+  it('tracks token usage, estimates USD cost, and supports split plan -> lane -> judge jobs', async () => {
+    const repo = await createTempRepo()
+    const baseOut = await mkdtemp(join(tmpdir(), 'devil-ci-split-'))
+    try {
+      const plan = await planDevilReview({
+        repoPath: repo.dir,
+        baseRef: repo.baseSha,
+        headRef: repo.headSha,
+        outputDir: join(baseOut, 'plan'),
+        mode: 'nightmare',
+      })
+      assert.deepEqual(plan.active_lanes, ['correctness', 'test-audit', 'contract-fact', 'security-cost'])
+
+      const lanesRoot = join(baseOut, 'lanes')
+      for (const lane of plan.active_lanes) {
+        const bundle = await runSingleLane({
+          repoPath: repo.dir,
+          baseRef: repo.baseSha,
+          headRef: repo.headSha,
+          outputDir: join(lanesRoot, lane),
+          mode: 'nightmare',
+          onlyLane: lane,
+          codexBinary: MOCK_CODEX,
+          extraEnv: scenarioEnv('block_p1'),
+        })
+        assert.equal(bundle.usage.input_tokens, 20000)
+        assert.equal(bundle.usage.cached_input_tokens, 8000)
+        assert.equal(bundle.usage.output_tokens, 1500)
+        assert.ok(typeof bundle.usage.estimated_cost_usd === 'number' && bundle.usage.estimated_cost_usd > 0)
+      }
+
+      const verdict = await runJudgeFromLanes({
+        repoPath: repo.dir,
+        baseRef: repo.baseSha,
+        headRef: repo.headSha,
+        outputDir: join(baseOut, 'verdict'),
+        lanesDir: lanesRoot,
+        mode: 'nightmare',
+        codexBinary: MOCK_CODEX,
+        extraEnv: scenarioEnv('block_p1'),
+      })
+      assert.equal(verdict.conclusion, 'blocked')
+      assert.equal(verdict.blocking_findings.length, 1)
+      // 4 lanes (20k in / 1.5k out each) + 1 judge (12k in / 0.8k out)
+      assert.equal(verdict.total_usage.input_tokens, 92000)
+      assert.equal(verdict.total_usage.cached_input_tokens, 36000)
+      assert.equal(verdict.total_usage.output_tokens, 6800)
+      assert.ok(typeof verdict.total_usage.estimated_cost_usd === 'number' && verdict.total_usage.estimated_cost_usd > 0)
+
+      const md = await readFile(join(baseOut, 'verdict', 'summary.md'), 'utf8')
+      assert.match(md, /本次 API 费用估算/)
+      assert.match(md, /独立二审法官/)
+
+      // Missing lane artifact -> fail-closed error!
+      await rm(join(lanesRoot, 'security-cost'), { recursive: true, force: true })
+      const missingVerdict = await runJudgeFromLanes({
+        repoPath: repo.dir,
+        baseRef: repo.baseSha,
+        headRef: repo.headSha,
+        outputDir: join(baseOut, 'verdict-missing'),
+        lanesDir: lanesRoot,
+        mode: 'nightmare',
+        codexBinary: MOCK_CODEX,
+        extraEnv: scenarioEnv('block_p1'),
+      })
+      assert.equal(missingVerdict.conclusion, 'error')
+      assert.ok(missingVerdict.errors.some((e) => e.includes('missing_lane_artifact')))
+    } finally {
+      await repo.cleanup()
+      await rm(baseOut, { recursive: true, force: true })
     }
   })
 })

@@ -2,6 +2,7 @@ import { spawn } from 'node:child_process'
 import { mkdir, readFile, writeFile } from 'node:fs/promises'
 import { dirname, join, resolve } from 'node:path'
 
+import { parseCodexJsonlUsage, type TokenUsage } from './cost.ts'
 import { isolatedGitEnv } from './git.ts'
 
 export type CodexExecOptions = {
@@ -25,6 +26,7 @@ export type CodexExecResult = {
   stdoutPath: string
   stderrPath: string
   durationMs: number
+  usage: TokenUsage
 }
 
 export function redactSecrets(text: string, secrets: readonly (string | undefined)[]): string {
@@ -71,6 +73,7 @@ export async function runCodexReadOnly(options: CodexExecOptions): Promise<Codex
     'exec',
     '--sandbox', 'read-only',
     '--skip-git-repo-check',
+    '--json',
     '--ephemeral',
     '--ignore-user-config',
     '--no-read-memories',
@@ -136,7 +139,8 @@ export async function runCodexReadOnly(options: CodexExecOptions): Promise<Codex
     throw new Error(`codex_invalid_json: ${options.label} 输出不是 JSON 对象`)
   }
 
-  return { rawJson: parsed, stdoutPath, stderrPath, durationMs }
+  const usage = parseCodexJsonlUsage(stdout, options.model)
+  return { rawJson: parsed, stdoutPath, stderrPath, durationMs, usage }
 }
 
 function spawnWithTimeout(
