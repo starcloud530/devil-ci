@@ -1,7 +1,9 @@
 import { execFile, spawn } from 'node:child_process'
 import { mkdir, readFile, writeFile } from 'node:fs/promises'
-import { dirname, join } from 'node:path'
+import { homedir } from 'node:os'
+import { dirname, join, resolve } from 'node:path'
 import { createInterface } from 'node:readline'
+import { fileURLToPath } from 'node:url'
 import { promisify } from 'node:util'
 
 import {
@@ -380,4 +382,106 @@ export async function runFeishuBridge(options: FeishuBridgeOptions): Promise<voi
       resolvePromise()
     })
   })
+}
+
+function xmlEscape(s: string): string {
+  return s
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+}
+
+export async function installMacLaunchAgent(params: {
+  repos: string[]
+  target: FeishuTarget
+  larkProfile?: string
+  allowedApprovers?: string[]
+  envFile?: string
+  label?: string
+}): Promise<{ plistPath: string; logPath: string; label: string }> {
+  if (process.platform !== 'darwin') {
+    throw new Error('feishu-install-service 目前仅支持 macOS launchd')
+  }
+  const label = params.label ?? 'com.starcloud.devil-ci-feishu-bridge'
+  const here = dirname(fileURLToPath(import.meta.url))
+  const cliJsPath = resolve(here, 'cli.js')
+  const projectRoot = here.endsWith(join('dist', 'src')) ? resolve(here, '..', '..') : resolve(here, '..')
+  const stateDir = defaultStateDir()
+  const logsDir = join(stateDir, 'logs')
+  const logPath = join(logsDir, 'feishu-bridge.log')
+  const runnerScript = join(stateDir, 'run-feishu-bridge.sh')
+  const launchAgentsDir = join(homedir(), 'Library', 'LaunchAgents')
+  const plistPath = join(launchAgentsDir, `${label}.plist`)
+
+  await Promise.all([
+    mkdir(logsDir, { recursive: true, mode: 0o700 }),
+    mkdir(launchAgentsDir, { recursive: true }),
+  ])
+
+  const bridgeArgs: string[] = [
+    'feishu-bridge',
+    '--repos', params.repos.join(','),
+  ]
+  if (params.larkProfile) bridgeArgs.push('--profile', params.larkProfile)
+  if (params.target.chatId) bridgeArgs.push('--chat-id', params.target.chatId)
+  else if (params.target.userId) bridgeArgs.push('--user-id', params.target.userId)
+  if (params.allowedApprovers && params.allowedApprovers.length > 0) {
+    bridgeArgs.push('--approver', params.allowedApprovers.join(','))
+  }
+
+  const envFile = params.envFile ? resolve(params.envFile) : join(projectRoot, '.env.local')
+  const nodeBin = process.execPath
+  const pathEnv = `${join(homedir(), '.local', 'bin')}:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin`
+  const quotedArgs = bridgeArgs.map((a) => `'${a.replace(/'/g, "'\\''")}'`).join(' ')
+
+  const scriptContent = [
+    '#!/bin/zsh',
+    'set -euo pipefail',
+    `export PATH="${pathEnv}"`,
+    `if [ -f "${envFile}" ]; then`,
+    '  set -a',
+    `  source "${envFile}"`,
+    '  set +a',
+    'fi',
+    `exec "${nodeBin}" "${cliJsPath}" ${quotedArgs}`,
+    '',
+  ].join('\n')
+  await writeFile(runnerScript, scriptContent, { encoding: 'utf8', mode: 0o700 })
+
+  const plist = `<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>${xmlEscape(label)}</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>/bin/zsh</string>
+    <string>${xmlEscape(runnerScript)}</string>
+  </array>
+  <key>WorkingDirectory</key>
+  <string>${xmlEscape(projectRoot)}</string>
+  <key>RunAtLoad</key>
+  <true/>
+  <key>KeepAlive</key>
+  <true/>
+  <key>ThrottleInterval</key>
+  <integer>10</integer>
+  <key>StandardOutPath</key>
+  <string>${xmlEscape(logPath)}</string>
+  <key>StandardErrorPath</key>
+  <string>${xmlEscape(logPath)}</string>
+</dict>
+</plist>
+`
+  await writeFile(plistPath, plist, { encoding: 'utf8', mode: 0o644 })
+
+  const uid = process.getuid?.()
+  if (typeof uid === 'number') {
+    await execFileAsync('launchctl', ['bootout', `gui/${uid}`, plistPath]).catch(() => {})
+    await execFileAsync('launchctl', ['bootstrap', `gui/${uid}`, plistPath])
+    await execFileAsync('launchctl', ['kickstart', '-k', `gui/${uid}/${label}`]).catch(() => {})
+  }
+  return { plistPath, logPath, label }
 }

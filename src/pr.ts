@@ -130,14 +130,26 @@ async function ensureBareRepoCache(repo: string, baseSha: string, headSha: strin
   } catch {
     exists = false
   }
+  if (exists) {
+    // Reject partial-clone caches (promisor remotes) because isolated git worktree cannot fetch blobs lazily.
+    try {
+      const promisor = (await runGit(['config', '--get', 'remote.origin.promisor'], cachePath)).trim()
+      if (promisor === 'true') {
+        await rm(cachePath, { recursive: true, force: true })
+        exists = false
+      }
+    } catch {
+      // Non-zero exit means not a promisor clone — good!
+    }
+  }
   if (!exists) {
     await mkdir(join(stateDir, 'repos', owner), { recursive: true, mode: 0o700 })
     const token = (await runGh(['auth', 'token'])).trim()
     const cloneUrl = token
       ? `https://x-access-token:${token}@github.com/${repo}.git`
       : `https://github.com/${repo}.git`
-    await runGit(['clone', '--bare', '--filter=blob:none', cloneUrl, cachePath])
-    // Remove embedded token from saved remote URL; subsequent fetches use gh auth helper or clean URL.
+    await runGit(['clone', '--bare', cloneUrl, cachePath])
+    // Remove embedded token from saved remote URL; subsequent fetches pass fresh gh token per call.
     await runGit(['remote', 'set-url', 'origin', `https://github.com/${repo}.git`], cachePath)
   }
   const token = (await runGh(['auth', 'token'])).trim()

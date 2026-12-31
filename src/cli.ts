@@ -4,7 +4,7 @@ import { resolve } from 'node:path'
 
 import { formatUsd } from './cost.ts'
 import { planDevilReview, runDevilReview, runJudgeFromLanes, runSingleLane } from './engine.ts'
-import { runFeishuBridge, sendApprovalCardForPr } from './feishu-bridge.ts'
+import { installMacLaunchAgent, runFeishuBridge, sendApprovalCardForPr } from './feishu-bridge.ts'
 import { runPrReview } from './pr.ts'
 import { formatChannelShortLabel, inspectLocalQuota, type ReviewChannelId } from './quota.ts'
 import { extractPriorFindingsFromComment } from './render.ts'
@@ -142,6 +142,7 @@ function printHelp(): void {
     '  devil-ci pr --repo <owner/repo> --pr <num> [--channel auto|agy-gemini|agy-claude|codex-local|openai-api] [--publish-status]',
     '  devil-ci feishu-send-approval --repo <owner/repo> --pr <num> (--chat-id <oc_xxx> | --user-id <ou_xxx>) [--profile <name>]',
     '  devil-ci feishu-bridge --repos <owner/repo,...> (--chat-id <oc_xxx> | --user-id <ou_xxx>) [--approver <ou_xxx>] [--profile <name>]',
+    '  devil-ci feishu-install-service --repos <owner/repo,...> (--chat-id <oc_xxx> | --user-id <ou_xxx>) [--approver <ou_xxx>] [--profile <name>]',
     '',
     '退出码：0=通过，1=阻断（有 P0/P1/高置信 P2），2=执行异常（Fail-Closed）',
     '',
@@ -252,6 +253,38 @@ async function main(): Promise<void> {
       process.stdout.write(`[devil-ci:feishu] 已发送审批卡片: ${repo}#${prNumber}@${res.headSha.slice(0, 7)} message_id=${res.messageId ?? 'unknown'}\n`)
     } catch (err: unknown) {
       process.stderr.write(`[devil-ci:feishu] FATAL: ${err instanceof Error ? err.message : String(err)}\n`)
+      process.exitCode = 2
+    }
+    return
+  }
+
+  if (command === 'feishu-install-service') {
+    const rawRepos = strFlag(flags, 'repos')
+    const chatId = strFlag(flags, 'chat-id')
+    const userId = strFlag(flags, 'user-id')
+    if (!rawRepos || (!chatId && !userId)) {
+      process.stderr.write('feishu-install-service 需要 --repos <owner/repo,...> 以及 --chat-id 或 --user-id\n')
+      process.exitCode = 2
+      return
+    }
+    const repos = rawRepos.split(',').map((s) => s.trim()).filter(Boolean)
+    const rawApprovers = strFlag(flags, 'approver')
+    const allowedApprovers = rawApprovers
+      ? rawApprovers.split(',').map((s) => s.trim()).filter(Boolean)
+      : undefined
+    try {
+      const installed = await installMacLaunchAgent({
+        repos,
+        target: { chatId, userId },
+        larkProfile: strFlag(flags, 'profile'),
+        allowedApprovers,
+        envFile: strFlag(flags, 'env-file'),
+      })
+      process.stdout.write(
+        `[devil-ci:service] 已安装并启动 macOS 开机自启服务\n  label: ${installed.label}\n  plist: ${installed.plistPath}\n  log:   ${installed.logPath}\n`,
+      )
+    } catch (err: unknown) {
+      process.stderr.write(`[devil-ci:service] FATAL: ${err instanceof Error ? err.message : String(err)}\n`)
       process.exitCode = 2
     }
     return
