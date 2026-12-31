@@ -80,7 +80,7 @@ npm test
    ```bash
    node dist/src/cli.js feishu-bridge \
      --profile devil-ci \
-     --repos starcloud530/AgentOS \
+     --repos <owner>/<repo> \
      --chat-id <你的CI群_oc_xxx> \
      --approver <你的_ou_xxx>
    ```
@@ -88,7 +88,7 @@ npm test
    ```bash
    node dist/src/cli.js feishu-send-approval \
      --profile devil-ci \
-     --repo starcloud530/AgentOS \
-     --pr 171 \
+     --repo <owner>/<repo> \
+     --pr <pr_number> \
      --chat-id <你的CI群_oc_xxx>
    ```
