@@ -4,6 +4,8 @@ export type ReviewLane = 'correctness' | 'test-audit' | 'contract-fact' | 'secur
 
 export type DevilMode = 'nightmare' | 'strict'
 
+export type DevilBackend = 'openai-agent' | 'codex'
+
 export type FindingPriority = 0 | 1 | 2 | 3
 
 export type ProsecutorDecision = 'pass' | 'changes_requested' | 'needs_review'
@@ -168,6 +170,7 @@ export type DevilReviewOptions = {
   prosecutorReasoningEffort?: string
   judgeModel?: string
   judgeReasoningEffort?: string
+  backend?: DevilBackend
   codexBinary?: string
   apiKey?: string
   apiBaseUrl?: string

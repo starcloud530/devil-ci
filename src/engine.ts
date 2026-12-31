@@ -10,6 +10,7 @@ import {
   prepareReviewWorkspace,
   sha256Text,
 } from './git.ts'
+import { runOpenAiReadOnlyAgent } from './openai-agent.ts'
 import { buildJudgePrompt, buildProsecutorPrompt } from './prompts.ts'
 import { renderLaneSummary, renderMarkdownReport } from './render.ts'
 import { buildReviewPlan, composeMergedRules, selectActiveLanes } from './routing.ts'
@@ -134,6 +135,63 @@ export async function planDevilReview(options: DevilReviewOptions): Promise<Revi
   }
 }
 
+function resolveBackend(options: DevilReviewOptions): 'openai-agent' | 'codex' {
+  if (options.backend) return options.backend
+  if (options.codexBinary || process.env.DEVIL_CI_CODEX_BIN) return 'codex'
+  return 'openai-agent'
+}
+
+async function invokeReadOnlyReviewer(params: {
+  options: DevilReviewOptions
+  checkoutDir: string
+  workDir: string
+  schemaPath: string
+  outputJsonPath: string
+  prompt: string
+  model?: string
+  reasoningEffort?: string
+  label: string
+  defaultBaseSha: string
+  defaultHeadSha: string
+}): Promise<{ rawJson: unknown; usage: TokenUsage }> {
+  const { options } = params
+  const timeoutMs = options.timeoutMs ?? 600_000
+  const backend = resolveBackend(options)
+  if (backend === 'codex') {
+    const codexBinary = options.codexBinary || process.env.DEVIL_CI_CODEX_BIN || 'codex'
+    return runCodexReadOnly({
+      codexBinary,
+      checkoutDir: params.checkoutDir,
+      workDir: params.workDir,
+      schemaPath: params.schemaPath,
+      outputJsonPath: params.outputJsonPath,
+      prompt: params.prompt,
+      model: params.model,
+      reasoningEffort: params.reasoningEffort,
+      apiKey: options.apiKey,
+      apiBaseUrl: options.apiBaseUrl,
+      timeoutMs,
+      label: params.label,
+      extraEnv: options.extraEnv,
+    })
+  }
+  return runOpenAiReadOnlyAgent({
+    checkoutDir: params.checkoutDir,
+    workDir: params.workDir,
+    schemaPath: params.schemaPath,
+    outputJsonPath: params.outputJsonPath,
+    prompt: params.prompt,
+    model: params.model,
+    reasoningEffort: params.reasoningEffort,
+    apiKey: options.apiKey,
+    apiBaseUrl: options.apiBaseUrl,
+    timeoutMs,
+    label: params.label,
+    defaultBaseSha: params.defaultBaseSha,
+    defaultHeadSha: params.defaultHeadSha,
+  })
+}
+
 async function executeShards(
   plan: readonly ReviewTaskShard[],
   workspace: Awaited<ReturnType<typeof prepareReviewWorkspace>>,
@@ -142,8 +200,6 @@ async function executeShards(
   workRoot: string,
   evidenceDir: string,
 ): Promise<{ records: LaneExecutionRecord[]; errors: string[] }> {
-  const codexBinary = options.codexBinary || process.env.DEVIL_CI_CODEX_BIN || 'codex'
-  const timeoutMs = options.timeoutMs ?? 600_000
   const concurrency = options.concurrency ?? 4
   const beforeFingerprint = await captureWorkspaceFingerprint(workspace.checkoutDir)
   const errors: string[] = []
@@ -166,8 +222,8 @@ async function executeShards(
     })
     const outJson = join(evidenceDir, `${label}.report.json`)
     try {
-      const execResult = await runCodexReadOnly({
-        codexBinary,
+      const execResult = await invokeReadOnlyReviewer({
+        options,
         checkoutDir: workspace.checkoutDir,
         workDir: join(workRoot, label),
         schemaPath: PROSECUTOR_SCHEMA,
@@ -175,11 +231,9 @@ async function executeShards(
         prompt,
         model: options.prosecutorModel,
         reasoningEffort: options.prosecutorReasoningEffort ?? 'high',
-        apiKey: options.apiKey,
-        apiBaseUrl: options.apiBaseUrl,
-        timeoutMs,
         label,
-        extraEnv: options.extraEnv,
+        defaultBaseSha: workspace.mergeBaseSha,
+        defaultHeadSha: workspace.headSha,
       })
 
       const afterFingerprint = await captureWorkspaceFingerprint(workspace.checkoutDir)
@@ -308,8 +362,6 @@ async function runJudgeAndFinalize(params: {
 }): Promise<DevilVerdict> {
   const { started, outputDir, workRoot, evidenceDir, workspace, envCtx, options, laneRecords, errors } = params
   const priorFindings = options.priorFindings ?? []
-  const codexBinary = options.codexBinary || process.env.DEVIL_CI_CODEX_BIN || 'codex'
-  const timeoutMs = options.timeoutMs ?? 600_000
   const beforeFingerprint = await captureWorkspaceFingerprint(workspace.checkoutDir)
 
   const allFindings: Array<{ lane: ReviewLane; finding: Finding }> = []
@@ -359,8 +411,8 @@ async function runJudgeAndFinalize(params: {
     })
     const judgeOutJson = join(evidenceDir, 'judge.report.json')
     try {
-      const judgeExec = await runCodexReadOnly({
-        codexBinary,
+      const judgeExec = await invokeReadOnlyReviewer({
+        options,
         checkoutDir: workspace.checkoutDir,
         workDir: join(workRoot, 'judge'),
         schemaPath: JUDGE_SCHEMA,
@@ -368,11 +420,9 @@ async function runJudgeAndFinalize(params: {
         prompt: judgePrompt,
         model: options.judgeModel ?? options.prosecutorModel,
         reasoningEffort: options.judgeReasoningEffort ?? 'high',
-        apiKey: options.apiKey,
-        apiBaseUrl: options.apiBaseUrl,
-        timeoutMs,
         label: 'judge',
-        extraEnv: options.extraEnv,
+        defaultBaseSha: workspace.mergeBaseSha,
+        defaultHeadSha: workspace.headSha,
       })
       judgeUsage = judgeExec.usage
 

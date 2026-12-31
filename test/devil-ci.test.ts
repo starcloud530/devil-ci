@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict'
 import { execFile } from 'node:child_process'
+import { createServer } from 'node:http'
 import { chmod, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
@@ -382,6 +383,95 @@ describe('Devil CI end-to-end invariants', () => {
     } finally {
       await repo.cleanup()
       await rm(baseOut, { recursive: true, force: true })
+    }
+  })
+
+  it('runs built-in openai-agent read-only tool loop over /v1/responses with multi-turn usage accounting', async () => {
+    const repo = await createTempRepo()
+    const outDir = await mkdtemp(join(tmpdir(), 'devil-ci-oa-'))
+    const callsSeen: string[] = []
+    let turn = 0
+    let savedRulesSha = ''
+    let savedContextSha = ''
+
+    const server = createServer((req, res) => {
+      const chunks: Buffer[] = []
+      req.on('data', (c: Buffer) => chunks.push(c))
+      req.on('end', () => {
+        const body = JSON.parse(Buffer.concat(chunks).toString('utf8')) as {
+          input?: Array<{ role?: string; content?: string; type?: string; output?: string }>
+          previous_response_id?: string
+        }
+        turn += 1
+        if (turn === 1) {
+          const prompt = body.input?.[0]?.content ?? ''
+          savedRulesSha = prompt.match(/rules_sha256:\s*"([0-9a-f]{64})"/)?.[1] ?? ''
+          savedContextSha = prompt.match(/context_sha256:\s*"([0-9a-f]{64})"/)?.[1] ?? ''
+          res.writeHead(200, { 'content-type': 'application/json' })
+          res.end(JSON.stringify({
+            id: 'resp_1',
+            model: 'gpt-5.4-2026-03-05',
+            output: [
+              { type: 'function_call', call_id: 'call_diff', name: 'git_diff', arguments: JSON.stringify({ path: 'src/app.ts', base_rev: null, head_rev: null }) },
+              { type: 'function_call', call_id: 'call_read', name: 'read_file', arguments: JSON.stringify({ path: 'src/auth.ts', start_line: 1, end_line: 20 }) },
+            ],
+            usage: { input_tokens: 5000, output_tokens: 100, input_tokens_details: { cached_tokens: 0 } },
+          }))
+          return
+        }
+        for (const item of body.input ?? []) {
+          if (item.type === 'function_call_output' && typeof item.output === 'string') {
+            callsSeen.push(item.output)
+          }
+        }
+        const finalReport = {
+          schema_version: 1,
+          lane: 'correctness',
+          shard_index: 0,
+          rules_sha256: savedRulesSha,
+          context_sha256: savedContextSha,
+          reviewed_paths: ['src/app.ts', 'src/auth.ts'],
+          decision: 'pass',
+          summary: 'Reviewed via native openai-agent read-only tools',
+          findings: [],
+          prior_resolutions: [],
+        }
+        res.writeHead(200, { 'content-type': 'application/json' })
+        res.end(JSON.stringify({
+          id: 'resp_2',
+          model: 'gpt-5.4-2026-03-05',
+          output_text: JSON.stringify(finalReport),
+          usage: { input_tokens: 6000, output_tokens: 200, input_tokens_details: { cached_tokens: 4000 } },
+        }))
+      })
+    })
+
+    await new Promise<void>((r) => server.listen(0, '127.0.0.1', () => r()))
+    const addr = server.address() as { port: number }
+    try {
+      const bundle = await runSingleLane({
+        repoPath: repo.dir,
+        baseRef: repo.baseSha,
+        headRef: repo.headSha,
+        outputDir: outDir,
+        mode: 'nightmare',
+        backend: 'openai-agent',
+        onlyLane: 'correctness',
+        apiKey: 'sk-test-1234567890abcdef',
+        apiBaseUrl: `http://127.0.0.1:${addr.port}/v1`,
+      })
+      assert.equal(bundle.errors.length, 0)
+      assert.equal(bundle.shards.length, 1)
+      assert.equal(bundle.shards[0]!.status, 'passed')
+      assert.equal(bundle.usage.input_tokens, 11000)
+      assert.equal(bundle.usage.cached_input_tokens, 4000)
+      assert.equal(bundle.usage.output_tokens, 300)
+      assert.ok(callsSeen.some((t) => t.includes('updateBalance')))
+      assert.ok(callsSeen.some((t) => t.includes('File: src/auth.ts')))
+    } finally {
+      server.close()
+      await repo.cleanup()
+      await rm(outDir, { recursive: true, force: true })
     }
   })
 })

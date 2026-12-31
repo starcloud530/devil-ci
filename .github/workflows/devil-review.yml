@@ -8,6 +8,11 @@ on:
         required: false
         type: string
         default: nightmare
+      backend:
+        description: "Execution backend: openai-agent (built-in read-only Responses agent, default) or codex (Codex CLI)"
+        required: false
+        type: string
+        default: openai-agent
       rules_path:
         description: "Relative path to repo-specific rules file (strictly loaded from base branch)"
         required: false
@@ -213,7 +218,8 @@ jobs:
           node-version: "22"
       - run: npm ci --ignore-scripts && npm run build
         working-directory: devil-ci-engine
-      - run: npm install -g "@openai/codex@${{ inputs.codex_version }}"
+      - if: inputs.backend == 'codex'
+        run: npm install -g "@openai/codex@${{ inputs.codex_version }}"
       - uses: actions/download-artifact@v4
         with:
           name: devil-ci-priors-${{ github.run_id }}-${{ github.run_attempt }}
@@ -225,7 +231,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          ARGS=(lane --lane correctness --repo "${GITHUB_WORKSPACE}/target-repo" --base "${{ github.event.pull_request.base.sha }}" --head "${{ github.event.pull_request.head.sha }}" --output "${RUNNER_TEMP}/lane-out" --mode "${{ inputs.mode }}" --rules-path "${{ inputs.rules_path }}" --pr-event "${GITHUB_EVENT_PATH}" --prior-findings "${RUNNER_TEMP}/devil-priors/priors.json" --prosecutor-effort "${{ inputs.prosecutor_effort }}" --max-paths-per-shard "${{ inputs.max_paths_per_shard }}" --max-shards "${{ inputs.max_shards }}" --concurrency "${{ inputs.concurrency }}")
+          ARGS=(lane --backend "${{ inputs.backend }}" --lane correctness --repo "${GITHUB_WORKSPACE}/target-repo" --base "${{ github.event.pull_request.base.sha }}" --head "${{ github.event.pull_request.head.sha }}" --output "${RUNNER_TEMP}/lane-out" --mode "${{ inputs.mode }}" --rules-path "${{ inputs.rules_path }}" --pr-event "${GITHUB_EVENT_PATH}" --prior-findings "${RUNNER_TEMP}/devil-priors/priors.json" --prosecutor-effort "${{ inputs.prosecutor_effort }}" --max-paths-per-shard "${{ inputs.max_paths_per_shard }}" --max-shards "${{ inputs.max_shards }}" --concurrency "${{ inputs.concurrency }}")
           [ -n "${{ inputs.prosecutor_model }}" ] && ARGS+=(--prosecutor-model "${{ inputs.prosecutor_model }}")
           node devil-ci-engine/dist/src/cli.js "${ARGS[@]}"
       - name: Write Step Summary
@@ -265,7 +271,8 @@ jobs:
           node-version: "22"
       - run: npm ci --ignore-scripts && npm run build
         working-directory: devil-ci-engine
-      - run: npm install -g "@openai/codex@${{ inputs.codex_version }}"
+      - if: inputs.backend == 'codex'
+        run: npm install -g "@openai/codex@${{ inputs.codex_version }}"
       - uses: actions/download-artifact@v4
         with:
           name: devil-ci-priors-${{ github.run_id }}-${{ github.run_attempt }}
@@ -277,7 +284,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          ARGS=(lane --lane test-audit --repo "${GITHUB_WORKSPACE}/target-repo" --base "${{ github.event.pull_request.base.sha }}" --head "${{ github.event.pull_request.head.sha }}" --output "${RUNNER_TEMP}/lane-out" --mode "${{ inputs.mode }}" --rules-path "${{ inputs.rules_path }}" --pr-event "${GITHUB_EVENT_PATH}" --prior-findings "${RUNNER_TEMP}/devil-priors/priors.json" --prosecutor-effort "${{ inputs.prosecutor_effort }}" --max-paths-per-shard "${{ inputs.max_paths_per_shard }}" --max-shards "${{ inputs.max_shards }}" --concurrency "${{ inputs.concurrency }}")
+          ARGS=(lane --backend "${{ inputs.backend }}" --lane test-audit --repo "${GITHUB_WORKSPACE}/target-repo" --base "${{ github.event.pull_request.base.sha }}" --head "${{ github.event.pull_request.head.sha }}" --output "${RUNNER_TEMP}/lane-out" --mode "${{ inputs.mode }}" --rules-path "${{ inputs.rules_path }}" --pr-event "${GITHUB_EVENT_PATH}" --prior-findings "${RUNNER_TEMP}/devil-priors/priors.json" --prosecutor-effort "${{ inputs.prosecutor_effort }}" --max-paths-per-shard "${{ inputs.max_paths_per_shard }}" --max-shards "${{ inputs.max_shards }}" --concurrency "${{ inputs.concurrency }}")
           [ -n "${{ inputs.prosecutor_model }}" ] && ARGS+=(--prosecutor-model "${{ inputs.prosecutor_model }}")
           node devil-ci-engine/dist/src/cli.js "${ARGS[@]}"
       - name: Write Step Summary
@@ -317,7 +324,8 @@ jobs:
           node-version: "22"
       - run: npm ci --ignore-scripts && npm run build
         working-directory: devil-ci-engine
-      - run: npm install -g "@openai/codex@${{ inputs.codex_version }}"
+      - if: inputs.backend == 'codex'
+        run: npm install -g "@openai/codex@${{ inputs.codex_version }}"
       - uses: actions/download-artifact@v4
         with:
           name: devil-ci-priors-${{ github.run_id }}-${{ github.run_attempt }}
@@ -329,7 +337,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          ARGS=(lane --lane contract-fact --repo "${GITHUB_WORKSPACE}/target-repo" --base "${{ github.event.pull_request.base.sha }}" --head "${{ github.event.pull_request.head.sha }}" --output "${RUNNER_TEMP}/lane-out" --mode "${{ inputs.mode }}" --rules-path "${{ inputs.rules_path }}" --pr-event "${GITHUB_EVENT_PATH}" --prior-findings "${RUNNER_TEMP}/devil-priors/priors.json" --prosecutor-effort "${{ inputs.prosecutor_effort }}" --max-paths-per-shard "${{ inputs.max_paths_per_shard }}" --max-shards "${{ inputs.max_shards }}" --concurrency "${{ inputs.concurrency }}")
+          ARGS=(lane --backend "${{ inputs.backend }}" --lane contract-fact --repo "${GITHUB_WORKSPACE}/target-repo" --base "${{ github.event.pull_request.base.sha }}" --head "${{ github.event.pull_request.head.sha }}" --output "${RUNNER_TEMP}/lane-out" --mode "${{ inputs.mode }}" --rules-path "${{ inputs.rules_path }}" --pr-event "${GITHUB_EVENT_PATH}" --prior-findings "${RUNNER_TEMP}/devil-priors/priors.json" --prosecutor-effort "${{ inputs.prosecutor_effort }}" --max-paths-per-shard "${{ inputs.max_paths_per_shard }}" --max-shards "${{ inputs.max_shards }}" --concurrency "${{ inputs.concurrency }}")
           [ -n "${{ inputs.prosecutor_model }}" ] && ARGS+=(--prosecutor-model "${{ inputs.prosecutor_model }}")
           node devil-ci-engine/dist/src/cli.js "${ARGS[@]}"
       - name: Write Step Summary
@@ -369,7 +377,8 @@ jobs:
           node-version: "22"
       - run: npm ci --ignore-scripts && npm run build
         working-directory: devil-ci-engine
-      - run: npm install -g "@openai/codex@${{ inputs.codex_version }}"
+      - if: inputs.backend == 'codex'
+        run: npm install -g "@openai/codex@${{ inputs.codex_version }}"
       - uses: actions/download-artifact@v4
         with:
           name: devil-ci-priors-${{ github.run_id }}-${{ github.run_attempt }}
@@ -381,7 +390,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          ARGS=(lane --lane security-cost --repo "${GITHUB_WORKSPACE}/target-repo" --base "${{ github.event.pull_request.base.sha }}" --head "${{ github.event.pull_request.head.sha }}" --output "${RUNNER_TEMP}/lane-out" --mode "${{ inputs.mode }}" --rules-path "${{ inputs.rules_path }}" --pr-event "${GITHUB_EVENT_PATH}" --prior-findings "${RUNNER_TEMP}/devil-priors/priors.json" --prosecutor-effort "${{ inputs.prosecutor_effort }}" --max-paths-per-shard "${{ inputs.max_paths_per_shard }}" --max-shards "${{ inputs.max_shards }}" --concurrency "${{ inputs.concurrency }}")
+          ARGS=(lane --backend "${{ inputs.backend }}" --lane security-cost --repo "${GITHUB_WORKSPACE}/target-repo" --base "${{ github.event.pull_request.base.sha }}" --head "${{ github.event.pull_request.head.sha }}" --output "${RUNNER_TEMP}/lane-out" --mode "${{ inputs.mode }}" --rules-path "${{ inputs.rules_path }}" --pr-event "${GITHUB_EVENT_PATH}" --prior-findings "${RUNNER_TEMP}/devil-priors/priors.json" --prosecutor-effort "${{ inputs.prosecutor_effort }}" --max-paths-per-shard "${{ inputs.max_paths_per_shard }}" --max-shards "${{ inputs.max_shards }}" --concurrency "${{ inputs.concurrency }}")
           [ -n "${{ inputs.prosecutor_model }}" ] && ARGS+=(--prosecutor-model "${{ inputs.prosecutor_model }}")
           node devil-ci-engine/dist/src/cli.js "${ARGS[@]}"
       - name: Write Step Summary
@@ -426,7 +435,8 @@ jobs:
           node-version: "22"
       - run: npm ci --ignore-scripts && npm run build
         working-directory: devil-ci-engine
-      - run: npm install -g "@openai/codex@${{ inputs.codex_version }}"
+      - if: inputs.backend == 'codex'
+        run: npm install -g "@openai/codex@${{ inputs.codex_version }}"
       - uses: actions/download-artifact@v4
         with:
           name: devil-ci-priors-${{ github.run_id }}-${{ github.run_attempt }}
@@ -445,7 +455,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          ARGS=(judge --lanes-dir "${RUNNER_TEMP}/devil-lanes" --repo "${GITHUB_WORKSPACE}/target-repo" --base "${{ github.event.pull_request.base.sha }}" --head "${{ github.event.pull_request.head.sha }}" --output "${RUNNER_TEMP}/devil-verdict" --mode "${{ inputs.mode }}" --rules-path "${{ inputs.rules_path }}" --pr-event "${GITHUB_EVENT_PATH}" --prior-findings "${RUNNER_TEMP}/devil-priors/priors.json" --judge-effort "${{ inputs.judge_effort }}")
+          ARGS=(judge --backend "${{ inputs.backend }}" --lanes-dir "${RUNNER_TEMP}/devil-lanes" --repo "${GITHUB_WORKSPACE}/target-repo" --base "${{ github.event.pull_request.base.sha }}" --head "${{ github.event.pull_request.head.sha }}" --output "${RUNNER_TEMP}/devil-verdict" --mode "${{ inputs.mode }}" --rules-path "${{ inputs.rules_path }}" --pr-event "${GITHUB_EVENT_PATH}" --prior-findings "${RUNNER_TEMP}/devil-priors/priors.json" --judge-effort "${{ inputs.judge_effort }}")
           [ -n "${{ inputs.judge_model }}" ] && ARGS+=(--judge-model "${{ inputs.judge_model }}")
           [ -n "${{ inputs.prosecutor_model }}" ] && ARGS+=(--prosecutor-model "${{ inputs.prosecutor_model }}")
           set +e

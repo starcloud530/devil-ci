@@ -5,7 +5,7 @@ import { resolve } from 'node:path'
 import { formatUsd } from './cost.ts'
 import { planDevilReview, runDevilReview, runJudgeFromLanes, runSingleLane } from './engine.ts'
 import { extractPriorFindingsFromComment } from './render.ts'
-import type { DevilMode, DevilReviewOptions, PrBackground, PriorFinding, ReviewLane } from './types.ts'
+import type { DevilBackend, DevilMode, DevilReviewOptions, PrBackground, PriorFinding, ReviewLane } from './types.ts'
 
 const VALID_LANES = new Set<ReviewLane>(['correctness', 'test-audit', 'contract-fact', 'security-cost'])
 
@@ -89,12 +89,20 @@ async function buildBaseOptions(flags: Record<string, string | boolean>): Promis
   const prBackground = prEventPath ? await readPrEvent(resolve(prEventPath)) : undefined
   const priorFindings = await loadPriors(flags)
 
+  const rawBackend = strFlag(flags, 'backend') ?? process.env.DEVIL_CI_BACKEND
+  const backend: DevilBackend | undefined = rawBackend === 'codex'
+    ? 'codex'
+    : rawBackend === 'openai-agent'
+      ? 'openai-agent'
+      : undefined
+
   return {
     repoPath: resolve(repoPath),
     baseRef,
     headRef,
     outputDir: resolve(outputDir),
     mode,
+    backend,
     rulesPath: strFlag(flags, 'rules-path'),
     prBackground,
     priorFindings,
