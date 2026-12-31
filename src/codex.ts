@@ -1,5 +1,6 @@
 import { spawn } from 'node:child_process'
 import { mkdir, readFile, writeFile } from 'node:fs/promises'
+import { homedir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
 
 import { parseCodexJsonlUsage, type TokenUsage } from './cost.ts'
@@ -16,6 +17,7 @@ export type CodexExecOptions = {
   reasoningEffort?: string
   apiKey?: string
   apiBaseUrl?: string
+  useLocalLogin?: boolean
   timeoutMs: number
   label: string
   extraEnv?: Record<string, string>
@@ -79,14 +81,18 @@ export async function runCodexReadOnly(options: CodexExecOptions): Promise<Codex
     { encoding: 'utf8', mode: 0o600 },
   )
 
+  const useLocalLogin = options.useLocalLogin === true && !options.apiKey
+  const userHome = process.env.HOME || homedir()
+  const localCodexHome = process.env.CODEX_HOME || join(userHome, '.codex')
+
   const env: NodeJS.ProcessEnv = {
     ...isolatedGitEnv(process.env),
     ...(options.extraEnv ?? {}),
-    HOME: homeDir,
+    HOME: useLocalLogin ? userHome : homeDir,
     TMPDIR: tmpDir,
     TMP: tmpDir,
     TEMP: tmpDir,
-    CODEX_HOME: codexHome,
+    CODEX_HOME: useLocalLogin ? localCodexHome : codexHome,
     DEVIL_CI_LABEL: options.label,
   }
   if (options.apiKey) {
@@ -102,12 +108,14 @@ export async function runCodexReadOnly(options: CodexExecOptions): Promise<Codex
     '--skip-git-repo-check',
     '--json',
     '--ephemeral',
-    '--ignore-user-config',
     '--no-read-memories',
     '--web-search', 'disabled',
     '--output-schema', resolve(options.schemaPath),
     '-o', resolve(options.outputJsonPath),
   ]
+  if (!useLocalLogin) {
+    args.push('--ignore-user-config')
+  }
   if (options.model?.trim()) {
     args.push('-m', options.model.trim())
   }

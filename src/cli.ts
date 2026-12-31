@@ -4,6 +4,9 @@ import { resolve } from 'node:path'
 
 import { formatUsd } from './cost.ts'
 import { planDevilReview, runDevilReview, runJudgeFromLanes, runSingleLane } from './engine.ts'
+import { runFeishuBridge, sendApprovalCardForPr } from './feishu-bridge.ts'
+import { runPrReview } from './pr.ts'
+import { formatChannelShortLabel, inspectLocalQuota, type ReviewChannelId } from './quota.ts'
 import { extractPriorFindingsFromComment } from './render.ts'
 import type { DevilBackend, DevilMode, DevilReviewOptions, PrBackground, PriorFinding, ReviewLane } from './types.ts'
 
@@ -92,9 +95,11 @@ async function buildBaseOptions(flags: Record<string, string | boolean>): Promis
   const rawBackend = strFlag(flags, 'backend') ?? process.env.DEVIL_CI_BACKEND
   const backend: DevilBackend | undefined = rawBackend === 'codex'
     ? 'codex'
-    : rawBackend === 'openai-agent'
-      ? 'openai-agent'
-      : undefined
+    : rawBackend === 'agy'
+      ? 'agy'
+      : rawBackend === 'openai-agent'
+        ? 'openai-agent'
+        : undefined
 
   return {
     repoPath: resolve(repoPath),
@@ -111,6 +116,8 @@ async function buildBaseOptions(flags: Record<string, string | boolean>): Promis
     judgeModel: strFlag(flags, 'judge-model') ?? process.env.DEVIL_CI_JUDGE_MODEL,
     judgeReasoningEffort: strFlag(flags, 'judge-effort') ?? process.env.DEVIL_CI_JUDGE_EFFORT,
     codexBinary: strFlag(flags, 'codex-bin'),
+    codexUseLocalLogin: flags['codex-local-login'] === true,
+    agyBinary: strFlag(flags, 'agy-bin'),
     apiKey: process.env.OPENAI_API_KEY,
     apiBaseUrl: process.env.OPENAI_BASE_URL,
     timeoutMs: (numFlag(flags, 'timeout-sec') ?? 600) * 1000,
@@ -131,6 +138,10 @@ function printHelp(): void {
     '  devil-ci lane   --lane <name> --repo <dir> --base <ref> --head <ref> --output <dir>',
     '  devil-ci judge  --lanes-dir <dir> --repo <dir> --base <ref> --head <ref> --output <dir>',
     '  devil-ci extract-priors --input <comment.md> --output <priors.json>',
+    '  devil-ci quota [--json]                                                       # 查看本机实时额度与推荐通道',
+    '  devil-ci pr --repo <owner/repo> --pr <num> [--channel auto|agy-gemini|agy-claude|codex-local|openai-api] [--publish-status]',
+    '  devil-ci feishu-send-approval --repo <owner/repo> --pr <num> (--chat-id <oc_xxx> | --user-id <ou_xxx>) [--profile <name>]',
+    '  devil-ci feishu-bridge --repos <owner/repo,...> (--chat-id <oc_xxx> | --user-id <ou_xxx>) [--approver <ou_xxx>] [--profile <name>]',
     '',
     '退出码：0=通过，1=阻断（有 P0/P1/高置信 P2），2=执行异常（Fail-Closed）',
     '',
@@ -156,6 +167,120 @@ async function main(): Promise<void> {
     const body = await readFile(resolve(input), 'utf8').catch(() => '')
     const priors = extractPriorFindingsFromComment(body)
     await writeFile(resolve(output), JSON.stringify(priors, null, 2) + '\n', 'utf8')
+    return
+  }
+
+  if (command === 'quota') {
+    const snapshot = await inspectLocalQuota({ agyBinary: strFlag(flags, 'agy-bin') })
+    if (flags.json === true) {
+      process.stdout.write(JSON.stringify(snapshot, null, 2) + '\n')
+    } else {
+      const g = snapshot.agyGemini
+      const c = snapshot.agyClaude
+      process.stdout.write([
+        `反重力 Gemini:     5h ${g?.fiveHourPct ?? '—'}% | 周 ${g?.weeklyPct ?? '—'}%`,
+        `反重力 Claude/GPT: 5h ${c?.fiveHourPct ?? '—'}% | 周 ${c?.weeklyPct ?? '—'}%`,
+        `本机 Codex:        ${snapshot.codexBinary ? '已就绪' : 'CLI未在PATH'} (auth=${snapshot.codexLoggedIn ? '已登录' : '未登录'}, 今日 ${snapshot.codexTodayRuns} 次)`,
+        `OpenAI 赠金:       ${snapshot.openaiApiConfigured ? `本月已用 $${snapshot.openaiMonthlyEstimatedUsd.toFixed(2)} / $${snapshot.openaiMonthlyBudgetUsd}` : '未配置 OPENAI_API_KEY'}`,
+        `默认推荐通道:      ${formatChannelShortLabel(snapshot.recommended)} (${snapshot.recommendedReason})`,
+        '',
+      ].join('\n'))
+    }
+    return
+  }
+
+  if (command === 'pr') {
+    const repo = strFlag(flags, 'repo')
+    const prNumber = numFlag(flags, 'pr')
+    if (!repo || !prNumber) {
+      process.stderr.write('pr 命令需要 --repo <owner/repo> 与 --pr <number>\n')
+      process.exitCode = 2
+      return
+    }
+    const rawChannel = (strFlag(flags, 'channel') ?? 'auto') as ReviewChannelId
+    const validChannels = new Set<ReviewChannelId>(['auto', 'agy-gemini', 'agy-claude', 'codex-local', 'openai-api'])
+    if (!validChannels.has(rawChannel)) {
+      process.stderr.write(`未知 --channel: ${rawChannel}\n`)
+      process.exitCode = 2
+      return
+    }
+    try {
+      const result = await runPrReview({
+        repo,
+        prNumber,
+        channel: rawChannel,
+        mode: strFlag(flags, 'mode') === 'strict' ? 'strict' : 'nightmare',
+        publishStatus: flags['publish-status'] === true,
+        statusContext: strFlag(flags, 'status-context'),
+        concurrency: numFlag(flags, 'concurrency'),
+        timeoutMs: (numFlag(flags, 'timeout-sec') ?? 600) * 1000,
+        onProgress: (m) => process.stderr.write(`[devil-ci:pr] ${m}\n`),
+      })
+      process.stdout.write(
+        `[devil-ci:pr] ${result.pr.repo}#${result.pr.number} engine=${result.resolution.label} conclusion=${result.verdict.conclusion} blocking=${result.verdict.blocking_findings.length} report=${result.reportPath}\n`,
+      )
+      if (result.verdict.conclusion === 'blocked') process.exitCode = 1
+      else if (result.verdict.conclusion === 'error') process.exitCode = 2
+    } catch (err: unknown) {
+      process.stderr.write(`[devil-ci:pr] FATAL: ${err instanceof Error ? err.message : String(err)}\n`)
+      process.exitCode = 2
+    }
+    return
+  }
+
+  if (command === 'feishu-send-approval') {
+    const repo = strFlag(flags, 'repo')
+    const prNumber = numFlag(flags, 'pr')
+    const chatId = strFlag(flags, 'chat-id')
+    const userId = strFlag(flags, 'user-id')
+    if (!repo || !prNumber || (!chatId && !userId)) {
+      process.stderr.write('feishu-send-approval 需要 --repo、--pr 以及 --chat-id 或 --user-id\n')
+      process.exitCode = 2
+      return
+    }
+    try {
+      const res = await sendApprovalCardForPr({
+        repo,
+        prNumber,
+        target: { chatId, userId },
+        larkProfile: strFlag(flags, 'profile'),
+      })
+      process.stdout.write(`[devil-ci:feishu] 已发送审批卡片: ${repo}#${prNumber}@${res.headSha.slice(0, 7)} message_id=${res.messageId ?? 'unknown'}\n`)
+    } catch (err: unknown) {
+      process.stderr.write(`[devil-ci:feishu] FATAL: ${err instanceof Error ? err.message : String(err)}\n`)
+      process.exitCode = 2
+    }
+    return
+  }
+
+  if (command === 'feishu-bridge') {
+    const rawRepos = strFlag(flags, 'repos')
+    const chatId = strFlag(flags, 'chat-id')
+    const userId = strFlag(flags, 'user-id')
+    if (!rawRepos || (!chatId && !userId)) {
+      process.stderr.write('feishu-bridge 需要 --repos <owner/repo,...> 以及 --chat-id 或 --user-id\n')
+      process.exitCode = 2
+      return
+    }
+    const repos = rawRepos.split(',').map((s) => s.trim()).filter(Boolean)
+    const rawApprovers = strFlag(flags, 'approver')
+    const allowedApprovers = rawApprovers
+      ? rawApprovers.split(',').map((s) => s.trim()).filter(Boolean)
+      : undefined
+    try {
+      await runFeishuBridge({
+        repos,
+        target: { chatId, userId },
+        larkProfile: strFlag(flags, 'profile'),
+        allowedApprovers,
+        pollIntervalSec: numFlag(flags, 'poll-sec'),
+        statusContext: strFlag(flags, 'status-context'),
+        mode: strFlag(flags, 'mode') === 'strict' ? 'strict' : 'nightmare',
+      })
+    } catch (err: unknown) {
+      process.stderr.write(`[devil-ci:feishu-bridge] FATAL: ${err instanceof Error ? err.message : String(err)}\n`)
+      process.exitCode = 2
+    }
     return
   }
 

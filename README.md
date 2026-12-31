@@ -63,3 +63,32 @@ npm install
 npm run typecheck
 npm test
 ```
+
+## 本机人工审批模式（飞书卡片选通道 + 实时额度看板，免公网 IP）
+
+如果你希望在 GitHub CI 跑完基础测试后，由**你本人在飞书群里看实时额度、点按钮审批选择通道**（反重力 Gemini / 反重力 Claude/GPT / 本机 Codex / 云端 OpenAI 赠金 / 跳过），并在跑完后自动把报告发到飞书群 + 回写 GitHub PR 评论与 Check 状态：
+
+1. 查看当前本机实时额度与默认推荐通道：
+   ```bash
+   node dist/src/cli.js quota
+   ```
+2. 给新建的 CI 专用飞书自建应用机器人配置独立 `lark-cli` Profile（在飞书开放平台开启 **事件与回调 → 长连接接收** 并勾选 `card.action.trigger`，再把机器人拉进你的 CI 专用群）：
+   ```bash
+   lark-cli --profile devil-ci config init
+   ```
+3. 启动本机飞书长连接审批桥（免公网 IP，仅允许你的 `open_id` 点击生效）：
+   ```bash
+   node dist/src/cli.js feishu-bridge \
+     --profile devil-ci \
+     --repos starcloud530/AgentOS \
+     --chat-id <你的CI群_oc_xxx> \
+     --approver <你的_ou_xxx>
+   ```
+4. 手动给任意 PR 立刻发一张审批卡片用于联调测试：
+   ```bash
+   node dist/src/cli.js feishu-send-approval \
+     --profile devil-ci \
+     --repo starcloud530/AgentOS \
+     --pr 171 \
+     --chat-id <你的CI群_oc_xxx>
+   ```

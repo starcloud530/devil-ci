@@ -2,6 +2,7 @@ import { mkdir, readdir, readFile, writeFile } from 'node:fs/promises'
 import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
+import { runAgyReadOnly } from './agy.ts'
 import { runCodexReadOnly } from './codex.ts'
 import { sumUsage, type TokenUsage } from './cost.ts'
 import {
@@ -135,8 +136,9 @@ export async function planDevilReview(options: DevilReviewOptions): Promise<Revi
   }
 }
 
-function resolveBackend(options: DevilReviewOptions): 'openai-agent' | 'codex' {
+function resolveBackend(options: DevilReviewOptions): 'openai-agent' | 'codex' | 'agy' {
   if (options.backend) return options.backend
+  if (options.agyBinary || process.env.DEVIL_CI_AGY_BIN) return 'agy'
   if (options.codexBinary || process.env.DEVIL_CI_CODEX_BIN) return 'codex'
   return 'openai-agent'
 }
@@ -157,6 +159,22 @@ async function invokeReadOnlyReviewer(params: {
   const { options } = params
   const timeoutMs = options.timeoutMs ?? 600_000
   const backend = resolveBackend(options)
+  if (backend === 'agy') {
+    const agyBinary = options.agyBinary || process.env.DEVIL_CI_AGY_BIN || 'agy'
+    return runAgyReadOnly({
+      agyBinary,
+      checkoutDir: params.checkoutDir,
+      workDir: params.workDir,
+      schemaPath: params.schemaPath,
+      outputJsonPath: params.outputJsonPath,
+      prompt: params.prompt,
+      model: params.model,
+      reasoningEffort: params.reasoningEffort,
+      timeoutMs,
+      label: params.label,
+      extraEnv: options.extraEnv,
+    })
+  }
   if (backend === 'codex') {
     const codexBinary = options.codexBinary || process.env.DEVIL_CI_CODEX_BIN || 'codex'
     return runCodexReadOnly({
@@ -170,6 +188,7 @@ async function invokeReadOnlyReviewer(params: {
       reasoningEffort: params.reasoningEffort,
       apiKey: options.apiKey,
       apiBaseUrl: options.apiBaseUrl,
+      useLocalLogin: options.codexUseLocalLogin,
       timeoutMs,
       label: params.label,
       extraEnv: options.extraEnv,

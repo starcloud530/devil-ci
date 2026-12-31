@@ -17,10 +17,25 @@ type ModelPricingPerMillion = {
 // Reference USD per 1M tokens for OpenAI Codex / GPT-5 series.
 // Falls back to conservative flagship estimate when model name is omitted or unrecognized.
 const MODEL_PRICING: Array<{ match: RegExp; price: ModelPricingPerMillion }> = [
+  // GPT-6 series
+  { match: /gpt-6(?:\.\d+)?-astra/i, price: { input: 8.0, cachedInput: 0.4, output: 40.0, label: 'gpt-6-astra' } },
+  { match: /gpt-6(?:\.\d+)?-sol/i, price: { input: 2.0, cachedInput: 0.2, output: 10.0, label: 'gpt-6-sol' } },
+  { match: /gpt-6(?:\.\d+)?-terra/i, price: { input: 1.0, cachedInput: 0.1, output: 5.0, label: 'gpt-6-terra' } },
+  { match: /gpt-6(?:\.\d+)?-luna/i, price: { input: 0.1, cachedInput: 0.01, output: 0.5, label: 'gpt-6-luna' } },
+  // GPT-5 series
+  { match: /gpt-5\.6-sol/i, price: { input: 5.0, cachedInput: 0.5, output: 30.0, label: 'gpt-5.6-sol' } },
+  { match: /gpt-5\.6-terra/i, price: { input: 2.0, cachedInput: 0.2, output: 12.0, label: 'gpt-5.6-terra' } },
+  { match: /gpt-5\.6-luna/i, price: { input: 0.2, cachedInput: 0.02, output: 1.2, label: 'gpt-5.6-luna' } },
   { match: /gpt-5(?:\.\d+)?-mini/i, price: { input: 0.25, cachedInput: 0.025, output: 2.0, label: 'gpt-5-mini' } },
   { match: /gpt-5(?:\.\d+)?-nano/i, price: { input: 0.05, cachedInput: 0.005, output: 0.4, label: 'gpt-5-nano' } },
   { match: /gpt-5(?:\.\d+)?-pro/i, price: { input: 15.0, cachedInput: 1.5, output: 120.0, label: 'gpt-5-pro' } },
   { match: /codex|gpt-5/i, price: { input: 1.75, cachedInput: 0.175, output: 14.0, label: 'gpt-5/codex' } },
+  // DeepSeek V4 & Kimi K3 (OpenRouter / direct)
+  { match: /deepseek-v4(?:\.\d+)?-flash|deepseek-flash/i, price: { input: 0.3, cachedInput: 0.006, output: 1.2, label: 'deepseek-v4-flash' } },
+  { match: /deepseek-v4(?:\.\d+)?-pro/i, price: { input: 1.32, cachedInput: 0.044, output: 3.96, label: 'deepseek-v4-pro' } },
+  { match: /kimi-k3\.2-flash/i, price: { input: 0.3, cachedInput: 0.006, output: 1.2, label: 'kimi-k3.2-flash' } },
+  { match: /kimi-k3\.1-pro/i, price: { input: 2.0, cachedInput: 0.2, output: 10.0, label: 'kimi-k3.1-pro' } },
+  // Reasoning o-series
   { match: /o3-mini|o4-mini/i, price: { input: 1.1, cachedInput: 0.275, output: 4.4, label: 'o4-mini' } },
   { match: /o3/i, price: { input: 2.0, cachedInput: 0.5, output: 8.0, label: 'o3' } },
 ]

@@ -1,0 +1,498 @@
+import { formatUsd } from './cost.ts'
+import type { PrMetadata } from './pr.ts'
+import {
+  formatChannelShortLabel,
+  type AgyGroupQuota,
+  type ChannelResolution,
+  type QuotaSnapshot,
+  type ReviewChannelId,
+} from './quota.ts'
+import type { DevilVerdict } from './types.ts'
+
+export type ApprovalActionPayload = {
+  kind: 'devil_ci_approval'
+  repo: string
+  pr: number
+  head_sha: string
+  choice: ReviewChannelId | 'skip'
+}
+
+function fmtAgyLine(label: string, group: AgyGroupQuota | null): string {
+  if (!group) return `**${label}**：暂不可用`
+  const h5 = group.fiveHourPct !== null ? `${group.fiveHourPct}%` : '—'
+  const wk = group.weeklyPct !== null ? `${group.weeklyPct}%` : '—'
+  return `**${label}**：5h 余 **${h5}** ｜ 周余 **${wk}**`
+}
+
+function fmtCodexLine(q: QuotaSnapshot): string {
+  if (!q.codexLoggedIn) return '**本机 Codex**：未检测到 `~/.codex` 登录态'
+  if (!q.codexBinary) return `**本机 Codex**：已登录（CLI 未在 PATH · 今日 ${q.codexTodayRuns} 次）`
+  const state = q.codexRateLimitedRecently ? '⚠️ 近期限流' : '✅ 可用'
+  return `**本机 Codex**：${state}（今日已跑 ${q.codexTodayRuns} 次）`
+}
+
+function fmtOpenAiLine(q: QuotaSnapshot): string {
+  if (!q.openaiApiConfigured) return '**OpenAI API 赠金**：未配置 `OPENAI_API_KEY`'
+  const rem = Math.max(0, q.openaiMonthlyBudgetUsd - q.openaiMonthlyEstimatedUsd)
+  return `**OpenAI 赠金**：本月已用 \$${q.openaiMonthlyEstimatedUsd.toFixed(2)} ｜ 估余 **\$${rem.toFixed(1)}**`
+}
+
+function makeButton(
+  text: string,
+  payload: ApprovalActionPayload,
+  type: 'primary_filled' | 'default' | 'danger' = 'default',
+  width: 'default' | 'fill' = 'default',
+): Record<string, unknown> {
+  return {
+    tag: 'button',
+    text: { tag: 'plain_text', content: text },
+    type,
+    width,
+    size: 'medium',
+    behaviors: [
+      {
+        type: 'callback',
+        value: payload,
+      },
+    ],
+  }
+}
+
+/**
+ * Feishu Card 2.0 — Human-in-the-loop approval card with live local quota snapshot.
+ * Follows P0-P7: unique header focus, grouped column_set blocks, one primary_filled + secondary options.
+ */
+export function buildApprovalCard(params: {
+  pr: PrMetadata
+  quota: QuotaSnapshot
+}): Record<string, unknown> {
+  const { pr, quota } = params
+  const recLabel = formatChannelShortLabel(quota.recommended)
+  const basePayload = {
+    kind: 'devil_ci_approval' as const,
+    repo: pr.repo,
+    pr: pr.number,
+    head_sha: pr.headSha,
+  }
+
+  return {
+    schema: '2.0',
+    config: {
+      update_multi: true,
+      width_mode: 'default',
+      summary: {
+        content: `[待审批] Devil CI · ${pr.repo}#${pr.number} ${pr.title}`,
+      },
+    },
+    header: {
+      title: { tag: 'plain_text', content: `Devil CI 审阅审批 · ${pr.repo}#${pr.number}` },
+      subtitle: { tag: 'plain_text', content: pr.title.slice(0, 90) },
+      template: 'blue',
+      text_tag_list: [
+        { tag: 'text_tag', text: { tag: 'plain_text', content: '待人工审批' }, color: 'blue' },
+      ],
+    },
+    body: {
+      direction: 'vertical',
+      padding: '12px 12px 16px 12px',
+      vertical_spacing: '12px',
+      elements: [
+        {
+          tag: 'column_set',
+          flex_mode: 'none',
+          background_style: 'grey-50',
+          horizontal_spacing: '12px',
+          columns: [
+            {
+              tag: 'column',
+              width: 'weighted',
+              weight: 1,
+              padding: '8px',
+              elements: [
+                {
+                  tag: 'markdown',
+                  content: `<font color='grey'>提交分支</font>\n**${pr.headRefName}** → \`${pr.baseRefName}\``,
+                },
+              ],
+            },
+            {
+              tag: 'column',
+              width: 'weighted',
+              weight: 1,
+              padding: '8px',
+              elements: [
+                {
+                  tag: 'markdown',
+                  content: `<font color='grey'>改动与提交</font>\n**${pr.changedFiles}** 个文件 · \`${pr.headSha.slice(0, 7)}\``,
+                },
+              ],
+            },
+            {
+              tag: 'column',
+              width: 'weighted',
+              weight: 1,
+              padding: '8px',
+              elements: [
+                {
+                  tag: 'markdown',
+                  content: `<font color='grey'>查看变更</font>\n[打开 GitHub PR #${pr.number}](${pr.url})`,
+                },
+              ],
+            },
+          ],
+        },
+        {
+          tag: 'column_set',
+          flex_mode: 'none',
+          background_style: 'blue-50',
+          horizontal_spacing: '12px',
+          columns: [
+            {
+              tag: 'column',
+              width: 'weighted',
+              weight: 1,
+              padding: '8px',
+              elements: [
+                {
+                  tag: 'markdown',
+                  content: [
+                    '**本机套餐实时额度**',
+                    fmtAgyLine('反重力 Gemini', quota.agyGemini),
+                    fmtAgyLine('反重力 Claude/GPT', quota.agyClaude),
+                  ].join('\n'),
+                },
+              ],
+            },
+            {
+              tag: 'column',
+              width: 'weighted',
+              weight: 1,
+              padding: '8px',
+              elements: [
+                {
+                  tag: 'markdown',
+                  content: [
+                    '**备用通道状态**',
+                    fmtCodexLine(quota),
+                    fmtOpenAiLine(quota),
+                  ].join('\n'),
+                },
+              ],
+            },
+          ],
+        },
+        {
+          tag: 'markdown',
+          content: `<font color='grey'>推荐通道：${quota.recommendedReason}。点击下方任意按钮由你本人派发执行，不点不会消耗任何额度。</font>`,
+        },
+        makeButton(
+          `批准执行（自动选有额度：${recLabel}）`,
+          { ...basePayload, choice: 'auto' },
+          'primary_filled',
+          'fill',
+        ),
+        {
+          tag: 'column_set',
+          flex_mode: 'flow',
+          horizontal_spacing: '8px',
+          columns: [
+            {
+              tag: 'column',
+              width: 'auto',
+              elements: [
+                makeButton('反重力 Gemini', { ...basePayload, choice: 'agy-gemini' }, 'default'),
+              ],
+            },
+            {
+              tag: 'column',
+              width: 'auto',
+              elements: [
+                makeButton('反重力 Claude/GPT', { ...basePayload, choice: 'agy-claude' }, 'default'),
+              ],
+            },
+            {
+              tag: 'column',
+              width: 'auto',
+              elements: [
+                makeButton('本机 Codex', { ...basePayload, choice: 'codex-local' }, 'default'),
+              ],
+            },
+            {
+              tag: 'column',
+              width: 'auto',
+              elements: [
+                makeButton('OpenAI 赠金', { ...basePayload, choice: 'openai-api' }, 'default'),
+              ],
+            },
+            {
+              tag: 'column',
+              width: 'auto',
+              elements: [
+                makeButton('跳过本次', { ...basePayload, choice: 'skip' }, 'danger'),
+              ],
+            },
+          ],
+        },
+      ],
+    },
+  }
+}
+
+export function buildRunningCard(params: {
+  repo: string
+  prNumber: number
+  headSha: string
+  channelLabel: string
+  approverId: string
+}): Record<string, unknown> {
+  return {
+    schema: '2.0',
+    config: { update_multi: true, width_mode: 'default' },
+    header: {
+      title: { tag: 'plain_text', content: `Devil CI 审阅中 · ${params.repo}#${params.prNumber}` },
+      subtitle: { tag: 'plain_text', content: `提交 ${params.headSha.slice(0, 7)} · 执行引擎：${params.channelLabel}` },
+      template: 'wathet',
+      text_tag_list: [
+        { tag: 'text_tag', text: { tag: 'plain_text', content: '执行中' }, color: 'wathet' },
+      ],
+    },
+    body: {
+      direction: 'vertical',
+      padding: '12px 12px 16px 12px',
+      vertical_spacing: '8px',
+      elements: [
+        {
+          tag: 'column_set',
+          flex_mode: 'none',
+          background_style: 'blue-50',
+          columns: [
+            {
+              tag: 'column',
+              width: 'weighted',
+              weight: 1,
+              padding: '8px',
+              elements: [
+                {
+                  tag: 'markdown',
+                  content: `已由审批人批准，正在本机隔离只读 worktree 中使用 **${params.channelLabel}** 执行 4 通道检察官 + 二审法官审阅。\n<font color='grey'>完成后会自动把完整报告发到本群并更新 GitHub PR Check 状态。</font>`,
+                },
+              ],
+            },
+          ],
+        },
+      ],
+    },
+  }
+}
+
+export function buildSkippedCard(params: {
+  repo: string
+  prNumber: number
+  headSha: string
+}): Record<string, unknown> {
+  return {
+    schema: '2.0',
+    config: { update_multi: true, width_mode: 'default' },
+    header: {
+      title: { tag: 'plain_text', content: `Devil CI 已跳过 · ${params.repo}#${params.prNumber}` },
+      subtitle: { tag: 'plain_text', content: `提交 ${params.headSha.slice(0, 7)}` },
+      template: 'grey',
+      text_tag_list: [
+        { tag: 'text_tag', text: { tag: 'plain_text', content: '已跳过' }, color: 'neutral' },
+      ],
+    },
+    body: {
+      direction: 'vertical',
+      padding: '12px 12px 16px 12px',
+      elements: [
+        {
+          tag: 'markdown',
+          content: '<font color=\'grey\'>已按你的审批跳过本次审阅，未消耗任何额度。</font>',
+        },
+      ],
+    },
+  }
+}
+
+export function buildResultCard(params: {
+  pr: PrMetadata
+  resolution: ChannelResolution
+  verdict: DevilVerdict
+  quotaAfter: QuotaSnapshot
+  commentUrl?: string
+}): Record<string, unknown> {
+  const { pr, resolution, verdict, quotaAfter, commentUrl } = params
+  const isPass = verdict.conclusion === 'pass'
+  const isBlocked = verdict.conclusion === 'blocked'
+  const template = isPass ? 'green' : isBlocked ? 'red' : 'orange'
+  const tagText = isPass ? '✅ 审阅放行' : isBlocked ? `🛑 阻断 (${verdict.blocking_findings.length})` : '⚠️ 执行异常'
+  const tagColor = isPass ? 'green' : isBlocked ? 'red' : 'orange'
+  const bgColor = isPass ? 'green-50' : isBlocked ? 'red-50' : 'orange-50'
+  const durationSec = (verdict.duration_ms / 1000).toFixed(1)
+  const costText = resolution.backend === 'openai-agent'
+    ? formatUsd(verdict.total_usage.estimated_cost_usd)
+    : '$0 (本机套餐)'
+
+  const detailLines: string[] = []
+  if (isPass) {
+    detailLines.push(`所有适用通道均通过 100% 路径覆盖与二审复核，已回写 GitHub \`devil-ci/review = success\`。`)
+  } else if (isBlocked) {
+    detailLines.push('**阻断项明细（前 8 项）：**')
+    for (const item of verdict.blocking_findings.slice(0, 8)) {
+      const p = `P${item.adjudication?.final_priority ?? item.finding.priority}`
+      detailLines.push(`- **${p}** \`${item.finding.path}:${item.finding.line}\` — ${item.finding.title}`)
+    }
+    if (verdict.blocking_findings.length > 8) {
+      detailLines.push(`- <font color='grey'>…其余 ${verdict.blocking_findings.length - 8} 项见 GitHub PR 完整评论</font>`)
+    }
+  } else {
+    detailLines.push('**执行错误（按 Fail-Closed 阻断）：**')
+    for (const err of verdict.errors.slice(0, 5)) {
+      detailLines.push(`- \`${err.slice(0, 220)}\``)
+    }
+  }
+
+  const quotaAfterLines = [
+    fmtAgyLine('反重力 Gemini', quotaAfter.agyGemini),
+    fmtAgyLine('反重力 Claude/GPT', quotaAfter.agyClaude),
+  ].join(' ｜ ')
+
+  return {
+    schema: '2.0',
+    config: {
+      update_multi: true,
+      width_mode: 'default',
+      summary: {
+        content: `[${tagText}] Devil CI · ${pr.repo}#${pr.number}`,
+      },
+    },
+    header: {
+      title: { tag: 'plain_text', content: `Devil CI 审阅报告 · ${pr.repo}#${pr.number}` },
+      subtitle: { tag: 'plain_text', content: pr.title.slice(0, 90) },
+      template,
+      text_tag_list: [
+        { tag: 'text_tag', text: { tag: 'plain_text', content: tagText }, color: tagColor },
+      ],
+    },
+    body: {
+      direction: 'vertical',
+      padding: '12px 12px 16px 12px',
+      vertical_spacing: '12px',
+      elements: [
+        {
+          tag: 'column_set',
+          flex_mode: 'none',
+          background_style: bgColor,
+          horizontal_spacing: '12px',
+          columns: [
+            {
+              tag: 'column',
+              width: 'weighted',
+              weight: 1,
+              padding: '8px',
+              elements: [
+                {
+                  tag: 'markdown',
+                  content: `<font color='grey'>最终结论</font>\n**${tagText}**`,
+                },
+              ],
+            },
+            {
+              tag: 'column',
+              width: 'weighted',
+              weight: 1,
+              padding: '8px',
+              elements: [
+                {
+                  tag: 'markdown',
+                  content: `<font color='grey'>执行引擎</font>\n**${resolution.label}**`,
+                },
+              ],
+            },
+            {
+              tag: 'column',
+              width: 'weighted',
+              weight: 1,
+              padding: '8px',
+              elements: [
+                {
+                  tag: 'markdown',
+                  content: `<font color='grey'>耗时 / 费用</font>\n**${durationSec}s** · ${costText}`,
+                },
+              ],
+            },
+          ],
+        },
+        {
+          tag: 'markdown',
+          content: detailLines.join('\n'),
+        },
+        {
+          tag: 'markdown',
+          content: `<font color='grey'>执行后剩余额度：${quotaAfterLines}</font>`,
+        },
+        {
+          tag: 'button',
+          text: { tag: 'plain_text', content: '查看 GitHub PR 完整报告' },
+          type: 'primary_filled',
+          width: 'fill',
+          behaviors: [
+            {
+              type: 'open_url',
+              default_url: commentUrl ?? pr.url,
+              pc_url: '',
+              ios_url: '',
+              android_url: '',
+            },
+          ],
+        },
+      ],
+    },
+  }
+}
+
+export function buildErrorCard(params: {
+  repo: string
+  prNumber: number
+  headSha: string
+  channelLabel: string
+  errorMessage: string
+}): Record<string, unknown> {
+  return {
+    schema: '2.0',
+    config: { update_multi: true, width_mode: 'default' },
+    header: {
+      title: { tag: 'plain_text', content: `Devil CI 执行失败 · ${params.repo}#${params.prNumber}` },
+      subtitle: { tag: 'plain_text', content: `提交 ${params.headSha.slice(0, 7)} · ${params.channelLabel}` },
+      template: 'orange',
+      text_tag_list: [
+        { tag: 'text_tag', text: { tag: 'plain_text', content: '执行异常' }, color: 'orange' },
+      ],
+    },
+    body: {
+      direction: 'vertical',
+      padding: '12px 12px 16px 12px',
+      elements: [
+        {
+          tag: 'column_set',
+          flex_mode: 'none',
+          background_style: 'orange-50',
+          columns: [
+            {
+              tag: 'column',
+              width: 'weighted',
+              weight: 1,
+              padding: '8px',
+              elements: [
+                {
+                  tag: 'markdown',
+                  content: `执行过程中发生错误：\n\`${params.errorMessage.slice(0, 500)}\``,
+                },
+              ],
+            },
+          ],
+        },
+      ],
+    },
+  }
+}
