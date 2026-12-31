@@ -14,7 +14,7 @@ import {
   buildSkippedCard,
   type ApprovalActionPayload,
 } from './feishu-cards.ts'
-import { fetchPrMetadata, listPendingApprovalPrs, runPrReview } from './pr.ts'
+import { DEFAULT_GATE_CONTEXT, fetchPrMetadata, listPendingApprovalPrs, runPrReview } from './pr.ts'
 import {
   defaultStateDir,
   formatChannelShortLabel,
@@ -174,7 +174,7 @@ export async function runFeishuBridge(options: FeishuBridgeOptions): Promise<voi
   const larkBinary = options.larkBinary ?? 'lark-cli'
   const stateDir = options.stateDir ?? defaultStateDir()
   const statePath = join(stateDir, 'bridge-state.json')
-  const statusContext = options.statusContext ?? 'devil-ci/review'
+  const statusContext = options.statusContext ?? DEFAULT_GATE_CONTEXT
   const pollMs = Math.max(10, options.pollIntervalSec ?? 30) * 1000
   const allowedSet = options.allowedApprovers && options.allowedApprovers.length > 0
     ? new Set(options.allowedApprovers)
@@ -298,12 +298,28 @@ export async function runFeishuBridge(options: FeishuBridgeOptions): Promise<voi
           quotaAfter: result.quotaAfter,
           commentUrl: result.commentUrl,
         })
-        await sendFeishuCard({
-          target: replyTarget,
-          card: reportCard,
-          larkBinary,
-          larkProfile: options.larkProfile,
-        })
+        let updatedInPlace = false
+        if (token) {
+          try {
+            await updateFeishuCardByToken({
+              token,
+              card: reportCard,
+              larkBinary,
+              larkProfile: options.larkProfile,
+            })
+            updatedInPlace = true
+          } catch (e) {
+            log(`原地更新终态卡片失败（将改发新卡片）: ${e instanceof Error ? e.message : String(e)}`)
+          }
+        }
+        if (!updatedInPlace) {
+          await sendFeishuCard({
+            target: replyTarget,
+            card: reportCard,
+            larkBinary,
+            larkProfile: options.larkProfile,
+          })
+        }
 
         const state = await readBridgeState(statePath)
         state.completed[key] = {
@@ -315,18 +331,35 @@ export async function runFeishuBridge(options: FeishuBridgeOptions): Promise<voi
       } catch (err: unknown) {
         const message = err instanceof Error ? err.message : String(err)
         log(`审阅异常 (${key}): ${message}`)
-        await sendFeishuCard({
-          target: replyTarget,
-          card: buildErrorCard({
-            repo: payload.repo,
-            prNumber: payload.pr,
-            headSha: payload.head_sha,
-            channelLabel,
-            errorMessage: message,
-          }),
-          larkBinary,
-          larkProfile: options.larkProfile,
-        }).catch(() => {})
+        const errorCard = buildErrorCard({
+          repo: payload.repo,
+          prNumber: payload.pr,
+          headSha: payload.head_sha,
+          channelLabel,
+          errorMessage: message,
+        })
+        let updatedInPlace = false
+        if (token) {
+          try {
+            await updateFeishuCardByToken({
+              token,
+              card: errorCard,
+              larkBinary,
+              larkProfile: options.larkProfile,
+            })
+            updatedInPlace = true
+          } catch {
+            // Token expired; fall back to sending a new card.
+          }
+        }
+        if (!updatedInPlace) {
+          await sendFeishuCard({
+            target: replyTarget,
+            card: errorCard,
+            larkBinary,
+            larkProfile: options.larkProfile,
+          }).catch(() => {})
+        }
       }
     } finally {
       inFlight.delete(key)

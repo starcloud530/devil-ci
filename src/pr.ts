@@ -14,7 +14,22 @@ import {
   type ReviewChannelId,
 } from './quota.ts'
 import { extractPriorFindingsFromComment } from './render.ts'
-import type { DevilMode, DevilVerdict, PrBackground, PriorFinding } from './types.ts'
+import type { DevilMode, DevilStageEvent, DevilVerdict, PrBackground, PriorFinding, ReviewLane } from './types.ts'
+
+export const DEFAULT_GATE_CONTEXT = 'devil-ci / 6. Judge & Gate'
+
+export const STAGE_STATUS_CONTEXTS = {
+  plan: 'devil-ci / 1. Plan',
+  correctness: 'devil-ci / 2. Correctness',
+  'test-audit': 'devil-ci / 3. Test Audit',
+  'contract-fact': 'devil-ci / 4. Fact Audit',
+  'security-cost': 'devil-ci / 5. Security & Cost',
+  judge: DEFAULT_GATE_CONTEXT,
+} as const
+
+function laneToContext(lane: ReviewLane): string {
+  return STAGE_STATUS_CONTEXTS[lane]
+}
 
 const execFileAsync = promisify(execFile)
 
@@ -39,6 +54,7 @@ export type RunPrReviewOptions = {
   channel: ReviewChannelId
   mode?: DevilMode
   publishStatus?: boolean
+  granularStatus?: boolean
   statusContext?: string
   concurrency?: number
   timeoutMs?: number
@@ -214,8 +230,9 @@ export async function publishCommitStatus(params: {
 
 export async function listPendingApprovalPrs(
   repo: string,
-  statusContext = 'devil-ci/review',
+  statusContext = DEFAULT_GATE_CONTEXT,
 ): Promise<PrMetadata[]> {
+  const acceptedContexts = new Set([statusContext, DEFAULT_GATE_CONTEXT, 'devil-ci/review'])
   const raw = await runGh([
     'pr', 'list',
     '--repo', repo,
@@ -245,7 +262,7 @@ export async function listPendingApprovalPrs(
       const statusData = JSON.parse(statusRaw) as {
         statuses?: Array<{ context?: string; state?: string }>
       }
-      const match = (statusData.statuses ?? []).find((s) => s.context === statusContext)
+      const match = (statusData.statuses ?? []).find((s) => typeof s.context === 'string' && acceptedContexts.has(s.context))
       if (match?.state === 'pending') {
         pending.push({
           repo,
@@ -306,28 +323,110 @@ export async function runPrReview(options: RunPrReviewOptions): Promise<RunPrRev
     url: pr.url,
   }
 
+  const gateContext = options.statusContext ?? DEFAULT_GATE_CONTEXT
+  const publishGranular = options.publishStatus === true && options.granularStatus !== false
+
+  const safeStatus = async (params: {
+    context: string
+    state: 'pending' | 'success' | 'failure' | 'error'
+    description: string
+    targetUrl?: string
+  }) => {
+    if (!options.publishStatus) return
+    await publishCommitStatus({
+      repo: pr.repo,
+      sha: pr.headSha,
+      context: params.context,
+      state: params.state,
+      description: params.description,
+      targetUrl: params.targetUrl ?? pr.url,
+    }).catch(() => {})
+  }
+
+  const onStageEvent = async (ev: DevilStageEvent): Promise<void> => {
+    if (!publishGranular) return
+    if (ev.type === 'plan_done') {
+      await safeStatus({
+        context: STAGE_STATUS_CONTEXTS.plan,
+        state: 'success',
+        description: `${ev.changedPaths} file(s) · ${ev.activeLanes.length} lane(s) via ${resolution.label}`,
+      })
+      for (const lane of ev.activeLanes) {
+        await safeStatus({
+          context: laneToContext(lane),
+          state: 'pending',
+          description: `Queued (${resolution.label})`,
+        })
+      }
+      await safeStatus({
+        context: gateContext,
+        state: 'pending',
+        description: `Waiting for ${ev.activeLanes.length} prosecutor lane(s)...`,
+      })
+      return
+    }
+    if (ev.type === 'lane_start') {
+      await safeStatus({
+        context: laneToContext(ev.lane),
+        state: 'pending',
+        description: `Running via ${resolution.label}...`,
+      })
+      return
+    }
+    if (ev.type === 'lane_done') {
+      const sec = (ev.durationMs / 1000).toFixed(0)
+      await safeStatus({
+        context: laneToContext(ev.lane),
+        state: ev.ok ? 'success' : 'error',
+        description: ev.ok
+          ? `${ev.reviewed}/${ev.assigned} paths · ${ev.findings} finding(s) (${sec}s)`
+          : `Failed: ${(ev.error ?? 'unknown error').slice(0, 100)}`,
+      })
+      return
+    }
+    if (ev.type === 'judge_start') {
+      await safeStatus({
+        context: gateContext,
+        state: 'pending',
+        description: `Judge adjudicating ${ev.candidateCount} finding(s) via ${resolution.label}...`,
+      })
+    }
+  }
+
   options.onProgress?.(`正在使用「${resolution.label}」执行只读魔鬼审阅...`)
-  const verdict = await runDevilReview({
-    repoPath: bareRepoPath,
-    baseRef: pr.baseSha,
-    headRef: pr.headSha,
-    outputDir,
-    mode: options.mode ?? 'nightmare',
-    backend: resolution.backend,
-    agyBinary: resolution.agyBinary,
-    codexBinary: resolution.codexBinary,
-    codexUseLocalLogin: resolution.codexUseLocalLogin,
-    apiKey: resolution.backend === 'openai-agent' ? process.env.OPENAI_API_KEY : undefined,
-    apiBaseUrl: process.env.OPENAI_BASE_URL,
-    prosecutorModel: resolution.prosecutorModel,
-    prosecutorReasoningEffort: resolution.prosecutorEffort,
-    judgeModel: resolution.judgeModel,
-    judgeReasoningEffort: resolution.judgeEffort,
-    prBackground,
-    priorFindings,
-    concurrency: options.concurrency ?? (resolution.backend === 'agy' ? 2 : 4),
-    timeoutMs: options.timeoutMs ?? 600_000,
-  })
+  let verdict: DevilVerdict
+  try {
+    verdict = await runDevilReview({
+      repoPath: bareRepoPath,
+      baseRef: pr.baseSha,
+      headRef: pr.headSha,
+      outputDir,
+      mode: options.mode ?? 'nightmare',
+      backend: resolution.backend,
+      agyBinary: resolution.agyBinary,
+      codexBinary: resolution.codexBinary,
+      codexUseLocalLogin: resolution.codexUseLocalLogin,
+      apiKey: resolution.backend === 'openai-agent' ? process.env.OPENAI_API_KEY : undefined,
+      apiBaseUrl: process.env.OPENAI_BASE_URL,
+      prosecutorModel: resolution.prosecutorModel,
+      prosecutorReasoningEffort: resolution.prosecutorEffort,
+      judgeModel: resolution.judgeModel,
+      judgeReasoningEffort: resolution.judgeEffort,
+      prBackground,
+      priorFindings,
+      concurrency: options.concurrency ?? (resolution.backend === 'agy' ? 2 : 4),
+      timeoutMs: options.timeoutMs ?? 600_000,
+      onStageEvent,
+    })
+  } catch (err: unknown) {
+    const msg = err instanceof Error ? err.message : String(err)
+    await safeStatus({
+      context: gateContext,
+      state: 'error',
+      description: `Devil CI error: ${msg.slice(0, 100)}`,
+    })
+    throw err
+  }
 
   const reportPath = join(outputDir, 'summary.md')
   const reportMarkdown = await readFile(reportPath, 'utf8')
@@ -366,7 +465,7 @@ export async function runPrReview(options: RunPrReviewOptions): Promise<RunPrRev
       sha: pr.headSha,
       state: statusState,
       description: desc,
-      context: options.statusContext ?? 'devil-ci/review',
+      context: gateContext,
       targetUrl: commentUrl,
     })
   }

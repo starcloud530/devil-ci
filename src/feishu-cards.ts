@@ -262,6 +262,10 @@ export function buildApprovalCard(params: {
   }
 }
 
+function nowHms(): string {
+  return new Date().toLocaleTimeString('zh-CN', { hour12: false })
+}
+
 export function buildRunningCard(params: {
   repo: string
   prNumber: number
@@ -274,7 +278,7 @@ export function buildRunningCard(params: {
     config: { update_multi: true, width_mode: 'default' },
     header: {
       title: { tag: 'plain_text', content: `Devil CI 审阅中 · ${params.repo}#${params.prNumber}` },
-      subtitle: { tag: 'plain_text', content: `提交 ${params.headSha.slice(0, 7)} · 执行引擎：${params.channelLabel}` },
+      subtitle: { tag: 'plain_text', content: `提交 ${params.headSha.slice(0, 7)} · ${params.channelLabel} · 开始于 ${nowHms()}` },
       template: 'wathet',
       text_tag_list: [
         { tag: 'text_tag', text: { tag: 'plain_text', content: '执行中' }, color: 'wathet' },
@@ -298,7 +302,7 @@ export function buildRunningCard(params: {
               elements: [
                 {
                   tag: 'markdown',
-                  content: `已由审批人批准，正在本机隔离只读 worktree 中使用 **${params.channelLabel}** 执行 4 通道检察官 + 二审法官审阅。\n<font color='grey'>完成后会自动把完整报告发到本群并更新 GitHub PR Check 状态。</font>`,
+                  content: `已由审批人批准，正在本机隔离只读 worktree 中使用 **${params.channelLabel}** 执行 4 通道检察官 + 二审法官审阅。\n<font color='grey'>各阶段进度会实时同步到 GitHub PR Checks（1. Plan ~ 6. Judge & Gate），完成后本卡片将原地更新为最终结果。</font>`,
                 },
               ],
             },
@@ -487,7 +491,7 @@ export function buildErrorCard(params: {
     config: { update_multi: true, width_mode: 'default' },
     header: {
       title: { tag: 'plain_text', content: `Devil CI 执行失败 · ${params.repo}#${params.prNumber}` },
-      subtitle: { tag: 'plain_text', content: `提交 ${params.headSha.slice(0, 7)} · ${params.channelLabel}` },
+      subtitle: { tag: 'plain_text', content: `提交 ${params.headSha.slice(0, 7)} · ${params.channelLabel} · ${nowHms()}` },
       template: 'orange',
       text_tag_list: [
         { tag: 'text_tag', text: { tag: 'plain_text', content: '执行异常' }, color: 'orange' },

@@ -222,8 +222,51 @@ async function executeShards(
   const concurrency = options.concurrency ?? 4
   const beforeFingerprint = await captureWorkspaceFingerprint(workspace.checkoutDir)
   const errors: string[] = []
+  const startedLanes = new Set<ReviewLane>()
+  const shardTotalsByLane = new Map<ReviewLane, number>()
+  const completedByLane = new Map<ReviewLane, LaneExecutionRecord[]>()
+  for (const s of plan) {
+    shardTotalsByLane.set(s.lane, (shardTotalsByLane.get(s.lane) ?? 0) + 1)
+  }
+
+  const emit = async (event: Parameters<NonNullable<DevilReviewOptions['onStageEvent']>>[0]) => {
+    if (!options.onStageEvent) return
+    try {
+      await options.onStageEvent(event)
+    } catch {
+      // Never let progress observer break review execution.
+    }
+  }
+
+  const recordLaneCompletion = async (rec: LaneExecutionRecord) => {
+    const list = completedByLane.get(rec.lane) ?? []
+    list.push(rec)
+    completedByLane.set(rec.lane, list)
+    if (list.length === (shardTotalsByLane.get(rec.lane) ?? 1)) {
+      const ok = list.every((r) => r.status !== 'failed')
+      const reviewed = list.reduce((s, r) => s + r.reviewedPaths.length, 0)
+      const assigned = list.reduce((s, r) => s + r.assignedPaths.length, 0)
+      const findings = list.reduce((s, r) => s + (r.report?.findings.length ?? 0), 0)
+      const durationMs = Math.max(...list.map((r) => r.durationMs))
+      const firstErr = list.find((r) => r.error)?.error
+      await emit({
+        type: 'lane_done',
+        lane: rec.lane,
+        ok,
+        reviewed,
+        assigned,
+        findings,
+        durationMs,
+        error: firstErr,
+      })
+    }
+  }
 
   const records = await runPool(plan, concurrency, async (shard): Promise<LaneExecutionRecord> => {
+    if (!startedLanes.has(shard.lane)) {
+      startedLanes.add(shard.lane)
+      await emit({ type: 'lane_start', lane: shard.lane })
+    }
     const laneStarted = Date.now()
     const label = `prosecutor-${shard.lane}-s${shard.shardIndex}`
     const prompt = buildProsecutorPrompt({
@@ -266,7 +309,7 @@ async function executeShards(
         contextSha256: envCtx.contextSha256,
       })
 
-      return {
+      const rec: LaneExecutionRecord = {
         lane: shard.lane,
         shardIndex: shard.shardIndex,
         status: report.findings.length > 0 ? 'findings' : 'passed',
@@ -276,10 +319,12 @@ async function executeShards(
         usage: execResult.usage,
         report,
       }
+      await recordLaneCompletion(rec)
+      return rec
     } catch (err: unknown) {
       const message = err instanceof Error ? err.message : String(err)
       errors.push(`${label}: ${message}`)
-      return {
+      const rec: LaneExecutionRecord = {
         lane: shard.lane,
         shardIndex: shard.shardIndex,
         status: 'failed',
@@ -288,6 +333,8 @@ async function executeShards(
         durationMs: Date.now() - laneStarted,
         error: message,
       }
+      await recordLaneCompletion(rec)
+      return rec
     }
   })
 
@@ -418,6 +465,9 @@ async function runJudgeAndFinalize(params: {
   let judgeUsage: TokenUsage | undefined
 
   if (judgeCandidates.length > 0) {
+    if (options.onStageEvent) {
+      await Promise.resolve(options.onStageEvent({ type: 'judge_start', candidateCount: judgeCandidates.length })).catch(() => {})
+    }
     const judgePrompt = buildJudgePrompt({
       mode: options.mode,
       baseSha: workspace.baseSha,
@@ -519,6 +569,15 @@ async function runJudgeAndFinalize(params: {
   }
 
   await persistOutputs(outputDir, verdict)
+  if (options.onStageEvent) {
+    await Promise.resolve(options.onStageEvent({
+      type: 'judge_done',
+      conclusion: verdict.conclusion,
+      blocking: verdict.blocking_findings.length,
+      dismissed: verdict.dismissed_findings.length,
+      errors: verdict.errors.length,
+    })).catch(() => {})
+  }
   return verdict
 }
 
@@ -657,6 +716,14 @@ export async function runDevilReview(options: DevilReviewOptions): Promise<Devil
       maxPathsPerShard: options.maxPathsPerShard,
       maxShardsPerLane: options.maxShardsPerLane,
     })
+    const activeLanes = [...new Set(plan.map((s) => s.lane))]
+    if (options.onStageEvent) {
+      await Promise.resolve(options.onStageEvent({
+        type: 'plan_done',
+        changedPaths: workspace.changedPaths.length,
+        activeLanes,
+      })).catch(() => {})
+    }
 
     if (plan.length === 0) {
       const verdict: DevilVerdict = {

@@ -157,6 +157,13 @@ export type DevilVerdict = {
   duration_ms: number
 }
 
+export type DevilStageEvent =
+  | { type: 'plan_done'; changedPaths: number; activeLanes: ReviewLane[] }
+  | { type: 'lane_start'; lane: ReviewLane }
+  | { type: 'lane_done'; lane: ReviewLane; ok: boolean; reviewed: number; assigned: number; findings: number; durationMs: number; error?: string }
+  | { type: 'judge_start'; candidateCount: number }
+  | { type: 'judge_done'; conclusion: DevilConclusion; blocking: number; dismissed: number; errors: number }
+
 export type DevilReviewOptions = {
   repoPath: string
   baseRef: string
@@ -183,4 +190,5 @@ export type DevilReviewOptions = {
   skipMergeTree?: boolean
   onlyLane?: ReviewLane
   extraEnv?: Record<string, string>
+  onStageEvent?: (event: DevilStageEvent) => void | Promise<void>
 }
