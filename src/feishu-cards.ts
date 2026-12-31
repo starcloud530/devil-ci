@@ -313,6 +313,38 @@ export function buildRunningCard(params: {
   }
 }
 
+export function buildCompletedNoticeCard(params: {
+  repo: string
+  prNumber: number
+  headSha: string
+  channelLabel: string
+  statusText: string
+  template: 'green' | 'red' | 'orange'
+}): Record<string, unknown> {
+  return {
+    schema: '2.0',
+    config: { update_multi: true, width_mode: 'default' },
+    header: {
+      title: { tag: 'plain_text', content: `Devil CI 审批已完结 · ${params.repo}#${params.prNumber}` },
+      subtitle: { tag: 'plain_text', content: `提交 ${params.headSha.slice(0, 7)} · ${params.channelLabel} · ${nowHms()}` },
+      template: params.template,
+      text_tag_list: [
+        { tag: 'text_tag', text: { tag: 'plain_text', content: params.statusText }, color: params.template },
+      ],
+    },
+    body: {
+      direction: 'vertical',
+      padding: '12px 12px 14px 12px',
+      elements: [
+        {
+          tag: 'markdown',
+          content: `<font color='grey'>本轮审阅已结束（${params.statusText}），完整历史战报已作为新消息发至群底（并追加写入 GitHub PR 评论，不覆盖历史）。</font>`,
+        },
+      ],
+    },
+  }
+}
+
 export function buildSkippedCard(params: {
   repo: string
   prNumber: number

@@ -1,6 +1,36 @@
 import type { TokenUsage } from './cost.ts'
 
-export type ReviewLane = 'correctness' | 'test-audit' | 'contract-fact' | 'security-cost'
+export type BuiltinLegacyLane = 'correctness' | 'test-audit' | 'contract-fact' | 'security-cost'
+
+// Generalized step/lane ID: supports legacy 4 lanes as well as any custom step ID from `.devilci/pipeline.yaml`.
+export type ReviewLane = string
+
+export type PipelineStep = {
+  id: string
+  name: string
+  uses?: string
+  rulesPaths: string[]
+  focus: string[]
+  paths: string[]
+  model?: string
+  effort?: string
+}
+
+export type PipelineStage = {
+  id: string
+  name: string
+  failFast: boolean
+  isJudge?: boolean
+  steps: PipelineStep[]
+}
+
+export type PipelineDefinition = {
+  version: 1
+  sourcePath: string
+  mode?: DevilMode
+  judgeName: string
+  stages: PipelineStage[]
+}
 
 export type DevilMode = 'nightmare' | 'strict'
 
@@ -86,6 +116,13 @@ export type PrBackground = {
 
 export type ReviewTaskShard = {
   lane: ReviewLane
+  stepName?: string
+  stageId?: string
+  usesBuiltin?: string
+  customFocus?: string[]
+  extraRulesText?: string
+  modelOverride?: string
+  effortOverride?: string
   shardIndex: number
   totalShards: number
   assignedPaths: string[]
@@ -102,8 +139,10 @@ export type ResolvedFindingDecision = {
 
 export type LaneExecutionRecord = {
   lane: ReviewLane
+  stepName?: string
+  stageId?: string
   shardIndex: number
-  status: 'passed' | 'findings' | 'failed'
+  status: 'passed' | 'findings' | 'failed' | 'skipped'
   assignedPaths: string[]
   reviewedPaths: string[]
   durationMs: number
@@ -121,6 +160,8 @@ export type LaneBundleArtifact = {
   merge_base_sha: string
   review_tree_sha: string
   rules_path: string | null
+  pipeline_path?: string | null
+  fail_fast_stopped_stage?: string | null
   rules_sha256: string
   context_sha256: string
   changed_paths: string[]
@@ -142,6 +183,8 @@ export type DevilVerdict = {
   merge_base_sha: string
   review_tree_sha: string
   rules_path: string | null
+  pipeline_path?: string | null
+  fail_fast_stopped_stage?: string | null
   rules_sha256: string
   context_sha256: string
   changed_paths: string[]
@@ -158,11 +201,31 @@ export type DevilVerdict = {
 }
 
 export type DevilStageEvent =
-  | { type: 'plan_done'; changedPaths: number; activeLanes: ReviewLane[] }
-  | { type: 'lane_start'; lane: ReviewLane }
-  | { type: 'lane_done'; lane: ReviewLane; ok: boolean; reviewed: number; assigned: number; findings: number; durationMs: number; error?: string }
-  | { type: 'judge_start'; candidateCount: number }
-  | { type: 'judge_done'; conclusion: DevilConclusion; blocking: number; dismissed: number; errors: number }
+  | {
+    type: 'plan_done'
+    changedPaths: number
+    activeLanes: ReviewLane[]
+    stepNames: Record<string, string>
+    judgeName: string
+    pipelinePath: string | null
+  }
+  | { type: 'lane_start'; lane: ReviewLane; stepName: string }
+  | {
+    type: 'lane_done'
+    lane: ReviewLane
+    stepName: string
+    ok: boolean
+    skipped?: boolean
+    skipReason?: string
+    reviewed: number
+    assigned: number
+    findings: number
+    durationMs: number
+    error?: string
+  }
+  | { type: 'fail_fast_triggered'; stageId: string; stageName: string; skippedLanes: Array<{ lane: ReviewLane; stepName: string }> }
+  | { type: 'judge_start'; candidateCount: number; judgeName: string }
+  | { type: 'judge_done'; conclusion: DevilConclusion; blocking: number; dismissed: number; errors: number; judgeName: string }
 
 export type DevilReviewOptions = {
   repoPath: string
@@ -171,6 +234,7 @@ export type DevilReviewOptions = {
   outputDir: string
   mode: DevilMode
   rulesPath?: string
+  pipelinePath?: string
   prBackground?: PrBackground
   priorFindings?: PriorFinding[]
   prosecutorModel?: string

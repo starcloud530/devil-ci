@@ -12,7 +12,6 @@ import type {
   ReviewTaskShard,
 } from './types.ts'
 
-const VALID_LANES = new Set<ReviewLane>(['correctness', 'test-audit', 'contract-fact', 'security-cost'])
 const VALID_PRIOR_STATUS = new Set(['resolved', 'reopened', 'regression', 'not_applicable'])
 const VALID_PROSECUTOR_DECISIONS = new Set(['pass', 'changes_requested', 'needs_review'])
 const VALID_JUDGE_VERDICTS = new Set(['block', 'dismiss', 'insufficient'])
@@ -57,7 +56,7 @@ export function validateProsecutorReport(
     throw new Error('schema_invalid: schema_version 必须为 1')
   }
   const lane = reqString(obj, 'lane', 'prosecutor_report') as ReviewLane
-  if (!VALID_LANES.has(lane) || lane !== expected.shard.lane) {
+  if (lane !== expected.shard.lane) {
     throw new Error(`schema_invalid: lane 不匹配，期望 ${expected.shard.lane}，实际 ${String(obj.lane)}`)
   }
   if (typeof obj.shard_index !== 'number' || !Number.isInteger(obj.shard_index) || obj.shard_index !== expected.shard.shardIndex) {

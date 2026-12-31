@@ -22,7 +22,7 @@
     },
     "lane": {
       "type": "string",
-      "enum": ["correctness", "test-audit", "contract-fact", "security-cost"]
+      "minLength": 1
     },
     "shard_index": {
       "type": "integer",

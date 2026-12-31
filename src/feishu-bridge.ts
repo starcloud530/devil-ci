@@ -8,6 +8,7 @@ import { promisify } from 'node:util'
 
 import {
   buildApprovalCard,
+  buildCompletedNoticeCard,
   buildErrorCard,
   buildResultCard,
   buildRunningCard,
@@ -298,28 +299,39 @@ export async function runFeishuBridge(options: FeishuBridgeOptions): Promise<voi
           quotaAfter: result.quotaAfter,
           commentUrl: result.commentUrl,
         })
-        let updatedInPlace = false
+        const statusText = result.verdict.conclusion === 'pass'
+          ? '审阅放行'
+          : result.verdict.conclusion === 'blocked'
+            ? `阻断 ${result.verdict.blocking_findings.length} 项`
+            : '执行异常'
+        const template = result.verdict.conclusion === 'pass'
+          ? 'green'
+          : result.verdict.conclusion === 'blocked'
+            ? 'red'
+            : 'orange'
+        // 1) Close the original approval card in place so no zombie "审阅中" card remains.
         if (token) {
-          try {
-            await updateFeishuCardByToken({
-              token,
-              card: reportCard,
-              larkBinary,
-              larkProfile: options.larkProfile,
-            })
-            updatedInPlace = true
-          } catch (e) {
-            log(`原地更新终态卡片失败（将改发新卡片）: ${e instanceof Error ? e.message : String(e)}`)
-          }
-        }
-        if (!updatedInPlace) {
-          await sendFeishuCard({
-            target: replyTarget,
-            card: reportCard,
+          await updateFeishuCardByToken({
+            token,
+            card: buildCompletedNoticeCard({
+              repo: payload.repo,
+              prNumber: payload.pr,
+              headSha: payload.head_sha,
+              channelLabel: result.resolution.label,
+              statusText,
+              template,
+            }),
             larkBinary,
             larkProfile: options.larkProfile,
-          })
+          }).catch(() => {})
         }
+        // 2) Always send a brand-new report message so Feishu pushes an alert & preserves every round in chat history.
+        await sendFeishuCard({
+          target: replyTarget,
+          card: reportCard,
+          larkBinary,
+          larkProfile: options.larkProfile,
+        })
 
         const state = await readBridgeState(statePath)
         state.completed[key] = {
@@ -331,6 +343,21 @@ export async function runFeishuBridge(options: FeishuBridgeOptions): Promise<voi
       } catch (err: unknown) {
         const message = err instanceof Error ? err.message : String(err)
         log(`审阅异常 (${key}): ${message}`)
+        if (token) {
+          await updateFeishuCardByToken({
+            token,
+            card: buildCompletedNoticeCard({
+              repo: payload.repo,
+              prNumber: payload.pr,
+              headSha: payload.head_sha,
+              channelLabel,
+              statusText: '执行异常',
+              template: 'orange',
+            }),
+            larkBinary,
+            larkProfile: options.larkProfile,
+          }).catch(() => {})
+        }
         const errorCard = buildErrorCard({
           repo: payload.repo,
           prNumber: payload.pr,
@@ -338,28 +365,12 @@ export async function runFeishuBridge(options: FeishuBridgeOptions): Promise<voi
           channelLabel,
           errorMessage: message,
         })
-        let updatedInPlace = false
-        if (token) {
-          try {
-            await updateFeishuCardByToken({
-              token,
-              card: errorCard,
-              larkBinary,
-              larkProfile: options.larkProfile,
-            })
-            updatedInPlace = true
-          } catch {
-            // Token expired; fall back to sending a new card.
-          }
-        }
-        if (!updatedInPlace) {
-          await sendFeishuCard({
-            target: replyTarget,
-            card: errorCard,
-            larkBinary,
-            larkProfile: options.larkProfile,
-          }).catch(() => {})
-        }
+        await sendFeishuCard({
+          target: replyTarget,
+          card: errorCard,
+          larkBinary,
+          larkProfile: options.larkProfile,
+        }).catch(() => {})
       }
     } finally {
       inFlight.delete(key)

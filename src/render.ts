@@ -11,11 +11,16 @@ import { toPriorFindings } from './validate.ts'
 const STATE_START = '<!-- devil-ci:state:v1'
 const STATE_END = 'devil-ci:state:v1 -->'
 
-export const LANE_LABELS: Record<ReviewLane, string> = {
+export const LANE_LABELS: Record<string, string> = {
   correctness: '逻辑与并发',
   'test-audit': '测试打假',
   'contract-fact': '契约与事实核查',
   'security-cost': '安全与成本',
+}
+
+function displayLaneLabel(lane: string, stepName?: string): string {
+  if (stepName) return stepName
+  return LANE_LABELS[lane] ?? lane
 }
 
 type EmbeddedState = {
@@ -49,7 +54,7 @@ function renderFindingBlock(item: ResolvedFindingDecision, index: number): strin
   const prio = item.adjudication ? item.adjudication.final_priority : f.priority
   const lines = [
     `#### ${index + 1}. ${formatPriority(prio)} \`${f.id}\` — ${f.title}`,
-    `- **位置**：\`${f.path}:${f.line}\`（通道：${LANE_LABELS[item.lane]} \`${item.lane}\` · 分类：\`${f.category}\`）`,
+    `- **位置**：\`${f.path}:${f.line}\`（通道：${displayLaneLabel(item.lane)} \`${item.lane}\` · 分类：\`${f.category}\`）`,
     `- **裁决**：${item.blockReason}`,
     `- **触发路径**：${f.trigger}`,
     `- **实际后果**：${f.impact}`,
@@ -66,7 +71,7 @@ function renderFindingBlock(item: ResolvedFindingDecision, index: number): strin
 }
 
 export function renderLaneSummary(bundle: LaneBundleArtifact): string {
-  const label = LANE_LABELS[bundle.lane]
+  const label = displayLaneLabel(bundle.lane)
   const totalFindings = bundle.shards.reduce((sum, s) => sum + (s.report?.findings.length ?? 0), 0)
   const failed = bundle.errors.length > 0 || bundle.shards.some((s) => s.status === 'failed')
   const title = failed
@@ -116,7 +121,10 @@ export function renderMarkdownReport(verdict: DevilVerdict): string {
     `- **模式**：\`${verdict.mode}\` | **总耗时**：${(verdict.duration_ms / 1000).toFixed(1)}s | **变更文件**：${verdict.changed_paths.length} 个`,
     `- **本次 API 费用估算**：${costLine}`,
     `- **模拟合入树**：\`${verdict.review_tree_sha.slice(0, 12)}\`（base \`${verdict.base_sha.slice(0, 12)}\` ← head \`${verdict.head_sha.slice(0, 12)}\`）`,
-    `- **规则基线**：${verdict.rules_path ? `\`${verdict.rules_path}\`（锁定自 base）` : '仅内置铁律'} · \`rules_sha256=${verdict.rules_sha256.slice(0, 12)}\``,
+    `- **规则基线**：${verdict.rules_path ? `\`${verdict.rules_path}\`（锁定自 base）` : '仅内置铁律'}${verdict.pipeline_path ? ` · 流水线 \`${verdict.pipeline_path}\`（锁定自 base）` : ''} · \`rules_sha256=${verdict.rules_sha256.slice(0, 12)}\``,
+    ...(verdict.fail_fast_stopped_stage
+      ? [`- **前置熔断（Fail-Fast）**：阶段 \`${verdict.fail_fast_stopped_stage}\` 已命中阻断，后续阶段已跳过以节省时间与额度`]
+      : []),
   ].join('\n')
 
   const laneRows = verdict.lanes.length > 0
@@ -124,9 +132,16 @@ export function renderMarkdownReport(verdict: DevilVerdict): string {
       '| 阶段 / 通道 | 分片 | 状态 | 路径覆盖 | 发现数 | Token 用量 | 估算费用 | 耗时 |',
       '| :--- | :---: | :---: | :---: | :---: | :--- | :---: | :---: |',
       ...verdict.lanes.map((l) => {
-        const icon = l.status === 'failed' ? '💥 失败' : l.status === 'findings' ? '⚠️ 有发现' : '✅ 通过'
+        const icon = l.status === 'failed'
+          ? '💥 失败'
+          : l.status === 'skipped'
+            ? '⏭ 已熔断跳过'
+            : l.status === 'findings'
+              ? '⚠️ 有发现'
+              : '✅ 通过'
         const count = l.report?.findings.length ?? 0
-        return `| ${LANE_LABELS[l.lane]} \`${l.lane}\` | #${l.shardIndex} | ${icon} | ${l.reviewedPaths.length}/${l.assignedPaths.length} | ${count} | ${formatUsageInline(l.usage)} | ${formatUsd(l.usage?.estimated_cost_usd ?? null)} | ${(l.durationMs / 1000).toFixed(1)}s |`
+        const nameLabel = displayLaneLabel(l.lane, l.stepName)
+        return `| ${nameLabel} \`${l.lane}\` | #${l.shardIndex} | ${icon} | ${l.reviewedPaths.length}/${l.assignedPaths.length} | ${count} | ${formatUsageInline(l.usage)} | ${formatUsd(l.usage?.estimated_cost_usd ?? null)} | ${(l.durationMs / 1000).toFixed(1)}s |`
       }),
       ...(verdict.judge_usage
         ? [`| 独立二审法官 \`judge\` | — | ⚖️ 已裁决 | — | 阻断 ${verdict.blocking_findings.length} / 驳回 ${verdict.dismissed_findings.length} | ${formatUsageInline(verdict.judge_usage)} | ${formatUsd(verdict.judge_usage.estimated_cost_usd)} | — |`]

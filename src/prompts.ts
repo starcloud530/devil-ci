@@ -1,3 +1,4 @@
+import { BUILTIN_CHECKS, isBuiltinCheckId } from './pipeline.ts'
 import type {
   DevilMode,
   Finding,
@@ -6,44 +7,33 @@ import type {
   ReviewTaskShard,
 } from './types.ts'
 
-const LANE_MISSIONS: Record<ReviewLane, { title: string; focus: string[] }> = {
-  correctness: {
-    title: '逻辑、并发与恢复魔鬼检察官（Correctness & Recovery Prosecutor）',
-    focus: [
-      '逐行核验控制流、状态机转换、空值/边界输入、数值溢出、类型收窄假设与异常路径。',
-      '重点挖掘并发竞态（Lost Update、TOCTOU、共享可变 Map/缓存交叉修改、重复请求幂等失效）。',
-      '核查崩溃/断网/超时/AbortSignal 中断后的状态一致性、清理逻辑与重启恢复行为。',
-      '结合 target_only_paths 核查合并到 base 主干后是否产生隐蔽语义冲突或行为漂移。',
-      '核查错误处理是否吞异常、掩盖真实根因、返回错误状态码或遗留半成品状态。',
-    ],
-  },
-  'test-audit': {
-    title: '测试打假魔鬼检察官（Test Integrity & Coverage Prosecutor）',
-    focus: [
-      '严禁因为现有单测全绿就相信改动正确——主动质疑测试是否真正验证了行为边界。',
-      '专抓“假测试”：过度 mock 把真正要测的业务逻辑绕过去、断言过弱（只测不抛错或只测字段存在）、或为了凑绿灯把旧断言改松/删掉。',
-      '对每个核心业务改动，核对是否缺少关键负面用例（失败分支、并发冲突、非法输入、边界值、权限拒绝）。',
-      '若 PR 改动了非平凡运行时逻辑却完全未新增/更新对应回归测试，直接报 P1 并写明 missing_test。',
-    ],
-  },
-  'contract-fact': {
-    title: '契约、兼容性与事实一致性魔鬼检察官（Contract & Fact Audit Prosecutor）',
-    focus: [
-      '逐条核对 PR 标题/描述、变更涉及的 docs/README/Schema/类型声明与代码真实实现是否一致。',
-      '严抓“货不对板”：文档或 PR 宣称已支持/已限制/已兜底但代码未落地，或代码改了对外行为/错误码/字段语义却未同步文档。',
-      '检查向后兼容性：是否静默删除/重命名字段、收紧入参导致旧客户端/旧配置/滚动发布混跑期失败。',
-      '检查模块依赖边界是否违规反向引用或破坏架构分层。',
-    ],
-  },
+const LEGACY_LANE_MISSIONS: Record<string, { title: string; focus: string[] }> = {
+  correctness: BUILTIN_CHECKS['builtin:correctness'],
+  'test-audit': BUILTIN_CHECKS['builtin:test-audit'],
+  'contract-fact': BUILTIN_CHECKS['builtin:contract-fact'],
   'security-cost': {
     title: '安全、多租户与性能成本魔鬼检察官（Security, Isolation & Cost Prosecutor）',
     focus: [
-      '严查越权与多租户隔离失效：是否缺失 tenant/user 归属校验、跨租户缓存/会话/文件串读、路径遍历/符号链接逃逸。',
-      '严查注入与 SSRF：命令注入、SQL 拼接、未校验的内网/回环 URL、动态代码执行（eval/new Function）、HTML/XSS 逃逸。',
-      '严查密钥与敏感数据泄漏：API Key、连接串、Cookie、内部堆栈或绝对路径是否可能写入日志、错误响应、前端回显或持久化快照。',
-      '严查性能与成本炸弹：无界增长的全局 Map/数组缓存、循环内 N+1 I/O、缺少超时/熔断的外部调用或 Agent 循环、破坏 LLM Prompt Cache 前缀。',
+      ...BUILTIN_CHECKS['builtin:security-secrets'].focus,
+      ...BUILTIN_CHECKS['builtin:cost-perf'].focus,
     ],
   },
+}
+
+function resolveShardMission(shard: ReviewTaskShard): { title: string; focus: string[] } {
+  const builtinSpec = isBuiltinCheckId(shard.usesBuiltin) ? BUILTIN_CHECKS[shard.usesBuiltin] : undefined
+  const legacySpec = LEGACY_LANE_MISSIONS[shard.lane]
+  const title = shard.stepName
+    ? `${shard.stepName} 魔鬼检察官（${shard.lane}）`
+    : builtinSpec?.title ?? legacySpec?.title ?? `${shard.lane} 专职魔鬼检察官`
+  const focus: string[] = [
+    ...(builtinSpec?.focus ?? (!shard.customFocus?.length && legacySpec ? legacySpec.focus : [])),
+    ...(shard.customFocus ?? []),
+  ]
+  if (focus.length === 0) {
+    focus.push('严格按照本轮生效规则与步骤专属规则逐行白盒审查分配的全部路径，只报告有确凿源码证据和可达触发路径的真实缺陷。')
+  }
+  return { title, focus }
 }
 
 export function buildProsecutorPrompt(input: {
@@ -59,7 +49,7 @@ export function buildProsecutorPrompt(input: {
   targetOnlyPaths: readonly string[]
   prBackground?: PrBackground
 }): string {
-  const mission = LANE_MISSIONS[input.shard.lane]
+  const mission = resolveShardMission(input.shard)
   const idPrefix = `${input.shard.lane}-s${input.shard.shardIndex}`
   const priorBlock = input.shard.priorFindings.length > 0
     ? JSON.stringify(input.shard.priorFindings, null, 2)
@@ -71,6 +61,10 @@ export function buildProsecutorPrompt(input: {
       input.prBackground.body ? `PR 描述：\n${input.prBackground.body}` : 'PR 描述：（空）',
     ].join('\n')
     : '（无外部 PR 文本，以 git diff 与仓库文档为准）'
+
+  const effectiveRules = input.shard.extraRulesText
+    ? `${input.mergedRules}\n\n${input.shard.extraRulesText}`
+    : input.mergedRules
 
   return [
     `你是 Devil CI 的【${mission.title}】。`,
@@ -109,7 +103,7 @@ export function buildProsecutorPrompt(input: {
     priorBlock,
     '',
     '## 本轮生效规则（已锁定自 base 分支）',
-    input.mergedRules,
+    effectiveRules,
   ].join('\n')
 }
 

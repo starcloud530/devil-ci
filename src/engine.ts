@@ -12,9 +12,10 @@ import {
   sha256Text,
 } from './git.ts'
 import { runOpenAiReadOnlyAgent } from './openai-agent.ts'
+import { filterPathsForStep, loadBaseLockedPipeline } from './pipeline.ts'
 import { buildJudgePrompt, buildProsecutorPrompt } from './prompts.ts'
 import { renderLaneSummary, renderMarkdownReport } from './render.ts'
-import { buildReviewPlan, composeMergedRules, selectActiveLanes } from './routing.ts'
+import { buildReviewPlan, composeMergedRules, partitionPaths, selectActiveLanes } from './routing.ts'
 import type {
   DevilReviewOptions,
   DevilVerdict,
@@ -22,6 +23,7 @@ import type {
   JudgeAdjudication,
   LaneBundleArtifact,
   LaneExecutionRecord,
+  PriorFinding,
   ResolvedFindingDecision,
   ReviewLane,
   ReviewTaskShard,
@@ -56,13 +58,30 @@ async function runPool<T, R>(
   return results
 }
 
+const LEGACY_STEP_NAMES: Record<string, string> = {
+  correctness: '2. Correctness',
+  'test-audit': '3. Test Audit',
+  'contract-fact': '4. Fact Audit',
+  'security-cost': '5. Security & Cost',
+}
+
 function buildContextEnvelope(
   mode: DevilReviewOptions['mode'],
   workspace: Awaited<ReturnType<typeof prepareReviewWorkspace>>,
   priorIds: readonly string[],
+  pipelineRawYaml?: string | null,
+  stepRulesText?: ReadonlyMap<string, string>,
 ) {
   const mergedRules = composeMergedRules(workspace.baseRulesText, workspace.rulesPath)
-  const rulesSha256 = sha256Text(mergedRules)
+  const extraParts: string[] = []
+  if (pipelineRawYaml) extraParts.push(`PIPELINE_YAML:\n${pipelineRawYaml}`)
+  if (stepRulesText && stepRulesText.size > 0) {
+    for (const key of [...stepRulesText.keys()].sort()) {
+      extraParts.push(`STEP_RULES[${key}]:\n${stepRulesText.get(key) ?? ''}`)
+    }
+  }
+  const rulesHashMaterial = extraParts.length > 0 ? `${mergedRules}\n\n${extraParts.join('\n\n')}` : mergedRules
+  const rulesSha256 = sha256Text(rulesHashMaterial)
   const contextPayload = {
     mode,
     base_sha: workspace.baseSha,
@@ -249,9 +268,11 @@ async function executeShards(
       const findings = list.reduce((s, r) => s + (r.report?.findings.length ?? 0), 0)
       const durationMs = Math.max(...list.map((r) => r.durationMs))
       const firstErr = list.find((r) => r.error)?.error
+      const stepName = rec.stepName ?? LEGACY_STEP_NAMES[rec.lane] ?? rec.lane
       await emit({
         type: 'lane_done',
         lane: rec.lane,
+        stepName,
         ok,
         reviewed,
         assigned,
@@ -263,9 +284,10 @@ async function executeShards(
   }
 
   const records = await runPool(plan, concurrency, async (shard): Promise<LaneExecutionRecord> => {
+    const stepName = shard.stepName ?? LEGACY_STEP_NAMES[shard.lane] ?? shard.lane
     if (!startedLanes.has(shard.lane)) {
       startedLanes.add(shard.lane)
-      await emit({ type: 'lane_start', lane: shard.lane })
+      await emit({ type: 'lane_start', lane: shard.lane, stepName })
     }
     const laneStarted = Date.now()
     const label = `prosecutor-${shard.lane}-s${shard.shardIndex}`
@@ -291,8 +313,8 @@ async function executeShards(
         schemaPath: PROSECUTOR_SCHEMA,
         outputJsonPath: outJson,
         prompt,
-        model: options.prosecutorModel,
-        reasoningEffort: options.prosecutorReasoningEffort ?? 'high',
+        model: shard.modelOverride ?? options.prosecutorModel,
+        reasoningEffort: shard.effortOverride ?? options.prosecutorReasoningEffort ?? 'high',
         label,
         defaultBaseSha: workspace.mergeBaseSha,
         defaultHeadSha: workspace.headSha,
@@ -311,6 +333,8 @@ async function executeShards(
 
       const rec: LaneExecutionRecord = {
         lane: shard.lane,
+        stepName: shard.stepName,
+        stageId: shard.stageId,
         shardIndex: shard.shardIndex,
         status: report.findings.length > 0 ? 'findings' : 'passed',
         assignedPaths: shard.assignedPaths,
@@ -326,6 +350,8 @@ async function executeShards(
       errors.push(`${label}: ${message}`)
       const rec: LaneExecutionRecord = {
         lane: shard.lane,
+        stepName: shard.stepName,
+        stageId: shard.stageId,
         shardIndex: shard.shardIndex,
         status: 'failed',
         assignedPaths: shard.assignedPaths,
@@ -425,8 +451,14 @@ async function runJudgeAndFinalize(params: {
   options: DevilReviewOptions
   laneRecords: LaneExecutionRecord[]
   errors: string[]
+  pipelinePath?: string | null
+  failFastStoppedStage?: string | null
+  judgeName?: string
+  preAdjudications?: ReadonlyMap<string, JudgeAdjudication>
+  preJudgeUsages?: readonly TokenUsage[]
 }): Promise<DevilVerdict> {
   const { started, outputDir, workRoot, evidenceDir, workspace, envCtx, options, laneRecords, errors } = params
+  const judgeName = params.judgeName ?? '6. Judge & Gate'
   const priorFindings = options.priorFindings ?? []
   const beforeFingerprint = await captureWorkspaceFingerprint(workspace.checkoutDir)
 
@@ -460,13 +492,19 @@ async function runJudgeAndFinalize(params: {
     .map((p) => p.id)
     .filter((id) => !resolvedPriorSet.has(id))
 
-  const judgeCandidates = allFindings.filter((item) => isCandidateForJudge(item.finding, options.mode))
-  const adjudicationMap = new Map<string, JudgeAdjudication>()
-  let judgeUsage: TokenUsage | undefined
+  const adjudicationMap = new Map<string, JudgeAdjudication>(params.preAdjudications ?? [])
+  const judgeUsages: TokenUsage[] = [...(params.preJudgeUsages ?? [])]
+  const judgeCandidates = allFindings.filter(
+    (item) => isCandidateForJudge(item.finding, options.mode) && !adjudicationMap.has(item.finding.id),
+  )
 
   if (judgeCandidates.length > 0) {
     if (options.onStageEvent) {
-      await Promise.resolve(options.onStageEvent({ type: 'judge_start', candidateCount: judgeCandidates.length })).catch(() => {})
+      await Promise.resolve(options.onStageEvent({
+        type: 'judge_start',
+        candidateCount: judgeCandidates.length,
+        judgeName,
+      })).catch(() => {})
     }
     const judgePrompt = buildJudgePrompt({
       mode: options.mode,
@@ -493,7 +531,7 @@ async function runJudgeAndFinalize(params: {
         defaultBaseSha: workspace.mergeBaseSha,
         defaultHeadSha: workspace.headSha,
       })
-      judgeUsage = judgeExec.usage
+      judgeUsages.push(judgeExec.usage)
 
       const postJudgeFingerprint = await captureWorkspaceFingerprint(workspace.checkoutDir)
       if (!fingerprintsEqual(beforeFingerprint, postJudgeFingerprint)) {
@@ -513,6 +551,8 @@ async function runJudgeAndFinalize(params: {
       errors.push(`judge: ${message}`)
     }
   }
+
+  const judgeUsage = judgeUsages.length > 0 ? sumUsage(judgeUsages) : undefined
 
   const blockingFindings: ResolvedFindingDecision[] = []
   const advisoryFindings: ResolvedFindingDecision[] = []
@@ -553,6 +593,8 @@ async function runJudgeAndFinalize(params: {
     merge_base_sha: workspace.mergeBaseSha,
     review_tree_sha: workspace.reviewTreeSha,
     rules_path: workspace.rulesPath,
+    pipeline_path: params.pipelinePath ?? null,
+    fail_fast_stopped_stage: params.failFastStoppedStage ?? null,
     rules_sha256: envCtx.rulesSha256,
     context_sha256: envCtx.contextSha256,
     changed_paths: workspace.changedPaths,
@@ -576,6 +618,7 @@ async function runJudgeAndFinalize(params: {
       blocking: verdict.blocking_findings.length,
       dismissed: verdict.dismissed_findings.length,
       errors: verdict.errors.length,
+      judgeName,
     })).catch(() => {})
   }
   return verdict
@@ -701,27 +744,284 @@ export async function runDevilReview(options: DevilReviewOptions): Promise<Devil
   })
 
   try {
-    const envCtx = buildContextEnvelope(options.mode, workspace, priorFindings.map((p) => p.id))
+    const loadedPipeline = await loadBaseLockedPipeline({
+      repoPath: options.repoPath,
+      baseSha: workspace.baseSha,
+      pipelinePath: options.pipelinePath,
+    })
+    const effectiveMode = loadedPipeline.pipeline?.mode ?? options.mode
+    const effectiveOptions: DevilReviewOptions = { ...options, mode: effectiveMode }
+
+    const envCtx = buildContextEnvelope(
+      effectiveMode,
+      workspace,
+      priorFindings.map((p) => p.id),
+      loadedPipeline.rawYaml,
+      loadedPipeline.stepRulesText,
+    )
     await writeFile(
       join(outputDir, 'context.json'),
       JSON.stringify({ ...envCtx.contextPayload, context_sha256: envCtx.contextSha256 }, null, 2) + '\n',
       { encoding: 'utf8', mode: 0o600 },
     )
 
+    // V2 Declarative Pipeline Mode: driven 100% by base-locked `.devilci/pipeline.yaml` with Stage fail_fast.
+    if (loadedPipeline.pipeline) {
+      const pipeline = loadedPipeline.pipeline
+      const stepNames: Record<string, string> = {}
+      const activeLanes: ReviewLane[] = []
+      const stagePlans: Array<{
+        stage: typeof pipeline.stages[number]
+        shards: ReviewTaskShard[]
+      }> = []
+
+      const knownStepIds = new Set(pipeline.stages.flatMap((st) => st.steps.map((sp) => sp.id)))
+      const orphanPriors = priorFindings.filter((p) => !knownStepIds.has(p.lane))
+      let orphanAttached = false
+
+      for (const stage of pipeline.stages) {
+        const stageShards: ReviewTaskShard[] = []
+        for (const step of stage.steps) {
+          const matchedPaths = filterPathsForStep(workspace.changedPaths, step.paths)
+          const stepPriors: PriorFinding[] = [
+            ...priorFindings.filter((p) => p.lane === step.id),
+            ...(!orphanAttached && orphanPriors.length > 0 ? orphanPriors : []),
+          ]
+          if (!orphanAttached && orphanPriors.length > 0 && (matchedPaths.length > 0 || stepPriors.length > 0)) {
+            orphanAttached = true
+          }
+          if (matchedPaths.length === 0 && stepPriors.length === 0) continue
+          const effectivePaths = matchedPaths.length > 0 ? matchedPaths : workspace.changedPaths
+          if (effectivePaths.length === 0) continue
+          stepNames[step.id] = step.name
+          activeLanes.push(step.id)
+          const buckets = partitionPaths(
+            effectivePaths,
+            options.maxPathsPerShard ?? 25,
+            options.maxShardsPerLane ?? 4,
+          )
+          buckets.forEach((assignedPaths, shardIndex) => {
+            const pathSet = new Set(assignedPaths)
+            const shardPriors = stepPriors.filter((p) => pathSet.has(p.path) || shardIndex === 0)
+            stageShards.push({
+              lane: step.id,
+              stepName: step.name,
+              stageId: stage.id,
+              usesBuiltin: step.uses,
+              customFocus: step.focus,
+              extraRulesText: loadedPipeline.stepRulesText.get(step.id),
+              modelOverride: step.model,
+              effortOverride: step.effort,
+              shardIndex,
+              totalShards: buckets.length,
+              assignedPaths,
+              priorFindings: shardPriors,
+            })
+          })
+        }
+        stagePlans.push({ stage, shards: stageShards })
+      }
+
+      if (options.onStageEvent) {
+        await Promise.resolve(options.onStageEvent({
+          type: 'plan_done',
+          changedPaths: workspace.changedPaths.length,
+          activeLanes,
+          stepNames,
+          judgeName: pipeline.judgeName,
+          pipelinePath: pipeline.sourcePath,
+        })).catch(() => {})
+      }
+
+      if (activeLanes.length === 0) {
+        const verdict: DevilVerdict = {
+          schema_version: 1,
+          conclusion: 'pass',
+          mode: effectiveMode,
+          base_sha: workspace.baseSha,
+          head_sha: workspace.headSha,
+          merge_base_sha: workspace.mergeBaseSha,
+          review_tree_sha: workspace.reviewTreeSha,
+          rules_path: workspace.rulesPath,
+          pipeline_path: pipeline.sourcePath,
+          fail_fast_stopped_stage: null,
+          rules_sha256: envCtx.rulesSha256,
+          context_sha256: envCtx.contextSha256,
+          changed_paths: workspace.changedPaths,
+          target_only_paths: workspace.targetOnlyPaths,
+          lanes: [],
+          total_usage: sumUsage([]),
+          blocking_findings: [],
+          advisory_findings: [],
+          dismissed_findings: [],
+          unresolved_prior_ids: [],
+          errors: [],
+          duration_ms: Date.now() - started,
+        }
+        await persistOutputs(outputDir, verdict)
+        return verdict
+      }
+
+      const allRecords: LaneExecutionRecord[] = []
+      const allErrors: string[] = []
+      const preAdjudications = new Map<string, JudgeAdjudication>()
+      const preJudgeUsages: TokenUsage[] = []
+      let failFastStoppedStage: string | null = null
+      const beforeFingerprint = await captureWorkspaceFingerprint(workspace.checkoutDir)
+
+      for (let idx = 0; idx < stagePlans.length; idx += 1) {
+        const { stage, shards } = stagePlans[idx]!
+        if (shards.length === 0) continue
+
+        const stageRes = await executeShards(shards, workspace, envCtx, effectiveOptions, workRoot, evidenceDir)
+        allRecords.push(...stageRes.records)
+        allErrors.push(...stageRes.errors)
+
+        if (stage.failFast) {
+          const stageCandidates: Array<{ lane: ReviewLane; finding: Finding }> = []
+          for (const rec of stageRes.records) {
+            if (!rec.report) continue
+            for (const f of rec.report.findings) {
+              if (isCandidateForJudge(f, effectiveMode)) {
+                stageCandidates.push({ lane: rec.lane, finding: f })
+              }
+            }
+          }
+
+          let stageHasBlocking = stageRes.errors.length > 0
+          if (!stageHasBlocking && stageCandidates.length > 0) {
+            if (options.onStageEvent) {
+              await Promise.resolve(options.onStageEvent({
+                type: 'judge_start',
+                candidateCount: stageCandidates.length,
+                judgeName: `${pipeline.judgeName} (fail-fast: ${stage.name})`,
+              })).catch(() => {})
+            }
+            const judgePrompt = buildJudgePrompt({
+              mode: effectiveMode,
+              baseSha: workspace.baseSha,
+              headSha: workspace.headSha,
+              mergeBaseSha: workspace.mergeBaseSha,
+              rulesSha256: envCtx.rulesSha256,
+              contextSha256: envCtx.contextSha256,
+              mergedRules: envCtx.mergedRules,
+              candidates: stageCandidates,
+            })
+            const judgeOutJson = join(evidenceDir, `judge-stage-${stage.id}.report.json`)
+            try {
+              const judgeExec = await invokeReadOnlyReviewer({
+                options: effectiveOptions,
+                checkoutDir: workspace.checkoutDir,
+                workDir: join(workRoot, `judge-${stage.id}`),
+                schemaPath: JUDGE_SCHEMA,
+                outputJsonPath: judgeOutJson,
+                prompt: judgePrompt,
+                model: options.judgeModel ?? options.prosecutorModel,
+                reasoningEffort: options.judgeReasoningEffort ?? 'high',
+                label: `judge-${stage.id}`,
+                defaultBaseSha: workspace.mergeBaseSha,
+                defaultHeadSha: workspace.headSha,
+              })
+              preJudgeUsages.push(judgeExec.usage)
+              const postJudgeFp = await captureWorkspaceFingerprint(workspace.checkoutDir)
+              if (!fingerprintsEqual(beforeFingerprint, postJudgeFp)) {
+                throw new Error('reviewer_modified_checkout: 阶段二审法官越过只读沙箱修改了工作区文件')
+              }
+              const validated = validateJudgeReport(judgeExec.rawJson, {
+                rulesSha256: envCtx.rulesSha256,
+                contextSha256: envCtx.contextSha256,
+                candidateIds: stageCandidates.map((c) => c.finding.id),
+              })
+              for (const adj of validated.adjudications) {
+                preAdjudications.set(adj.finding_id, adj)
+              }
+              stageHasBlocking = stageCandidates.some((item) => {
+                const adj = preAdjudications.get(item.finding.id) ?? null
+                return evaluateFindingDecision(item, adj, effectiveMode).blocking
+              })
+            } catch (err: unknown) {
+              allErrors.push(`judge-${stage.id}: ${err instanceof Error ? err.message : String(err)}`)
+              stageHasBlocking = true
+            }
+          }
+
+          if (stageHasBlocking) {
+            failFastStoppedStage = stage.name
+            const skippedLanes: Array<{ lane: ReviewLane; stepName: string }> = []
+            for (let rem = idx + 1; rem < stagePlans.length; rem += 1) {
+              const remStage = stagePlans[rem]!
+              const seenSkipped = new Set<string>()
+              for (const remShard of remStage.shards) {
+                allRecords.push({
+                  lane: remShard.lane,
+                  stepName: remShard.stepName,
+                  stageId: remStage.stage.id,
+                  shardIndex: remShard.shardIndex,
+                  status: 'skipped',
+                  assignedPaths: remShard.assignedPaths,
+                  reviewedPaths: [],
+                  durationMs: 0,
+                })
+                if (!seenSkipped.has(remShard.lane)) {
+                  seenSkipped.add(remShard.lane)
+                  const name = remShard.stepName ?? remShard.lane
+                  skippedLanes.push({ lane: remShard.lane, stepName: name })
+                }
+              }
+            }
+            if (options.onStageEvent && skippedLanes.length > 0) {
+              await Promise.resolve(options.onStageEvent({
+                type: 'fail_fast_triggered',
+                stageId: stage.id,
+                stageName: stage.name,
+                skippedLanes,
+              })).catch(() => {})
+            }
+            break
+          }
+        }
+      }
+
+      return await runJudgeAndFinalize({
+        started,
+        outputDir,
+        workRoot,
+        evidenceDir,
+        workspace,
+        envCtx,
+        options: effectiveOptions,
+        laneRecords: allRecords,
+        errors: allErrors,
+        pipelinePath: pipeline.sourcePath,
+        failFastStoppedStage,
+        judgeName: pipeline.judgeName,
+        preAdjudications,
+        preJudgeUsages,
+      })
+    }
+
+    // Legacy default 4-lane routing when repo has no `.devilci/pipeline.yaml`.
     const plan = buildReviewPlan({
       changedPaths: workspace.changedPaths,
-      mode: options.mode,
+      mode: effectiveMode,
       hasPrBackground: Boolean(options.prBackground && (options.prBackground.title || options.prBackground.body)),
       priorFindings,
       maxPathsPerShard: options.maxPathsPerShard,
       maxShardsPerLane: options.maxShardsPerLane,
     })
     const activeLanes = [...new Set(plan.map((s) => s.lane))]
+    const stepNames: Record<string, string> = {}
+    for (const lane of activeLanes) {
+      stepNames[lane] = LEGACY_STEP_NAMES[lane] ?? lane
+    }
     if (options.onStageEvent) {
       await Promise.resolve(options.onStageEvent({
         type: 'plan_done',
         changedPaths: workspace.changedPaths.length,
         activeLanes,
+        stepNames,
+        judgeName: '6. Judge & Gate',
+        pipelinePath: null,
       })).catch(() => {})
     }
 
@@ -729,12 +1029,14 @@ export async function runDevilReview(options: DevilReviewOptions): Promise<Devil
       const verdict: DevilVerdict = {
         schema_version: 1,
         conclusion: 'pass',
-        mode: options.mode,
+        mode: effectiveMode,
         base_sha: workspace.baseSha,
         head_sha: workspace.headSha,
         merge_base_sha: workspace.mergeBaseSha,
         review_tree_sha: workspace.reviewTreeSha,
         rules_path: workspace.rulesPath,
+        pipeline_path: null,
+        fail_fast_stopped_stage: null,
         rules_sha256: envCtx.rulesSha256,
         context_sha256: envCtx.contextSha256,
         changed_paths: workspace.changedPaths,
@@ -752,7 +1054,7 @@ export async function runDevilReview(options: DevilReviewOptions): Promise<Devil
       return verdict
     }
 
-    const { records, errors } = await executeShards(plan, workspace, envCtx, options, workRoot, evidenceDir)
+    const { records, errors } = await executeShards(plan, workspace, envCtx, effectiveOptions, workRoot, evidenceDir)
     return await runJudgeAndFinalize({
       started,
       outputDir,
@@ -760,7 +1062,7 @@ export async function runDevilReview(options: DevilReviewOptions): Promise<Devil
       evidenceDir,
       workspace,
       envCtx,
-      options,
+      options: effectiveOptions,
       laneRecords: records,
       errors,
     })

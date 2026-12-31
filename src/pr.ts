@@ -14,21 +14,17 @@ import {
   type ReviewChannelId,
 } from './quota.ts'
 import { extractPriorFindingsFromComment } from './render.ts'
-import type { DevilMode, DevilStageEvent, DevilVerdict, PrBackground, PriorFinding, ReviewLane } from './types.ts'
+import type { DevilMode, DevilStageEvent, DevilVerdict, PrBackground, PriorFinding } from './types.ts'
 
 export const DEFAULT_GATE_CONTEXT = 'devil-ci / 6. Judge & Gate'
 
 export const STAGE_STATUS_CONTEXTS = {
   plan: 'devil-ci / 1. Plan',
-  correctness: 'devil-ci / 2. Correctness',
-  'test-audit': 'devil-ci / 3. Test Audit',
-  'contract-fact': 'devil-ci / 4. Fact Audit',
-  'security-cost': 'devil-ci / 5. Security & Cost',
   judge: DEFAULT_GATE_CONTEXT,
 } as const
 
-function laneToContext(lane: ReviewLane): string {
-  return STAGE_STATUS_CONTEXTS[lane]
+function stepStatusContext(stepName: string): string {
+  return `devil-ci / ${stepName}`
 }
 
 const execFileAsync = promisify(execFile)
@@ -179,31 +175,33 @@ async function ensureBareRepoCache(repo: string, baseSha: string, headSha: strin
 export async function fetchExistingDevilComment(
   repo: string,
   prNumber: number,
-): Promise<{ id: number; body: string } | null> {
+): Promise<{ id: number; body: string; roundCount: number } | null> {
   const raw = await runGh([
     'api',
     `repos/${repo}/issues/${prNumber}/comments?per_page=100`,
   ])
   const comments = JSON.parse(raw) as Array<{ id: number; body?: string }>
-  for (let i = comments.length - 1; i >= 0; i -= 1) {
-    const c = comments[i]!
-    if (typeof c.body === 'string' && c.body.includes('<!-- devil-ci:state:v1')) {
-      return { id: c.id, body: c.body }
-    }
-  }
-  return null
+  const devilComments = comments.filter(
+    (c) => typeof c.body === 'string' && c.body.includes('<!-- devil-ci:state:v1'),
+  )
+  if (devilComments.length === 0) return null
+  const latest = devilComments[devilComments.length - 1]!
+  return { id: latest.id, body: latest.body!, roundCount: devilComments.length }
 }
 
+/**
+ * Append-only PR comment publisher: always creates a new comment per round so historical reports are preserved.
+ */
 export async function publishPrComment(
   repo: string,
   prNumber: number,
   body: string,
-  existingCommentId?: number,
 ): Promise<string> {
   const payload = JSON.stringify({ body })
-  const raw = existingCommentId
-    ? await runGh(['api', '--method', 'PATCH', `repos/${repo}/issues/comments/${existingCommentId}`, '--input', '-'], payload)
-    : await runGh(['api', '--method', 'POST', `repos/${repo}/issues/${prNumber}/comments`, '--input', '-'], payload)
+  const raw = await runGh(
+    ['api', '--method', 'POST', `repos/${repo}/issues/${prNumber}/comments`, '--input', '-'],
+    payload,
+  )
   const parsed = JSON.parse(raw) as { html_url?: string }
   return parsed.html_url ?? `https://github.com/${repo}/pull/${prNumber}`
 }
@@ -343,31 +341,42 @@ export async function runPrReview(options: RunPrReviewOptions): Promise<RunPrRev
     }).catch(() => {})
   }
 
+  let activeJudgeContext = gateContext
   const onStageEvent = async (ev: DevilStageEvent): Promise<void> => {
     if (!publishGranular) return
     if (ev.type === 'plan_done') {
+      activeJudgeContext = stepStatusContext(ev.judgeName)
+      const pipelineNote = ev.pipelinePath ? ` · ${ev.pipelinePath}` : ''
       await safeStatus({
         context: STAGE_STATUS_CONTEXTS.plan,
         state: 'success',
-        description: `${ev.changedPaths} file(s) · ${ev.activeLanes.length} lane(s) via ${resolution.label}`,
+        description: `${ev.changedPaths} file(s) · ${ev.activeLanes.length} step(s)${pipelineNote}`,
       })
       for (const lane of ev.activeLanes) {
+        const name = ev.stepNames[lane] ?? lane
         await safeStatus({
-          context: laneToContext(lane),
+          context: stepStatusContext(name),
           state: 'pending',
           description: `Queued (${resolution.label})`,
         })
       }
       await safeStatus({
-        context: gateContext,
+        context: activeJudgeContext,
         state: 'pending',
-        description: `Waiting for ${ev.activeLanes.length} prosecutor lane(s)...`,
+        description: `Waiting for ${ev.activeLanes.length} step(s)...`,
       })
+      if (activeJudgeContext !== gateContext) {
+        await safeStatus({
+          context: gateContext,
+          state: 'pending',
+          description: `Running ${ev.activeLanes.length} step(s) via ${resolution.label}...`,
+        })
+      }
       return
     }
     if (ev.type === 'lane_start') {
       await safeStatus({
-        context: laneToContext(ev.lane),
+        context: stepStatusContext(ev.stepName),
         state: 'pending',
         description: `Running via ${resolution.label}...`,
       })
@@ -376,7 +385,7 @@ export async function runPrReview(options: RunPrReviewOptions): Promise<RunPrRev
     if (ev.type === 'lane_done') {
       const sec = (ev.durationMs / 1000).toFixed(0)
       await safeStatus({
-        context: laneToContext(ev.lane),
+        context: stepStatusContext(ev.stepName),
         state: ev.ok ? 'success' : 'error',
         description: ev.ok
           ? `${ev.reviewed}/${ev.assigned} paths · ${ev.findings} finding(s) (${sec}s)`
@@ -384,9 +393,19 @@ export async function runPrReview(options: RunPrReviewOptions): Promise<RunPrRev
       })
       return
     }
+    if (ev.type === 'fail_fast_triggered') {
+      for (const skipped of ev.skippedLanes) {
+        await safeStatus({
+          context: stepStatusContext(skipped.stepName),
+          state: 'success',
+          description: `Skipped (fail-fast stopped at ${ev.stageName})`,
+        })
+      }
+      return
+    }
     if (ev.type === 'judge_start') {
       await safeStatus({
-        context: gateContext,
+        context: activeJudgeContext,
         state: 'pending',
         description: `Judge adjudicating ${ev.candidateCount} finding(s) via ${resolution.label}...`,
       })
@@ -442,13 +461,13 @@ export async function runPrReview(options: RunPrReviewOptions): Promise<RunPrRev
   let commentUrl: string | undefined
   let statusState: 'success' | 'failure' | 'error' | undefined
   if (options.publishStatus) {
-    options.onProgress?.(`正在回写 GitHub PR 评论与 Check 状态...`)
-    const headerNote = `> 审阅引擎：**${resolution.label}**（本机人工审批触发）\n\n`
+    options.onProgress?.(`正在追加 GitHub PR 评论并回写 Check 状态...`)
+    const roundNum = (existingComment?.roundCount ?? 0) + 1
+    const headerNote = `> 第 **${roundNum}** 轮魔鬼审阅 · 提交 \`${pr.headSha.slice(0, 7)}\` · 引擎：**${resolution.label}**（本机人工审批触发）\n\n`
     commentUrl = await publishPrComment(
       pr.repo,
       pr.number,
       headerNote + reportMarkdown,
-      existingComment?.id,
     )
     statusState = verdict.conclusion === 'pass'
       ? 'success'
@@ -465,9 +484,19 @@ export async function runPrReview(options: RunPrReviewOptions): Promise<RunPrRev
       sha: pr.headSha,
       state: statusState,
       description: desc,
-      context: gateContext,
+      context: activeJudgeContext,
       targetUrl: commentUrl,
     })
+    if (activeJudgeContext !== gateContext) {
+      await publishCommitStatus({
+        repo: pr.repo,
+        sha: pr.headSha,
+        state: statusState,
+        description: desc,
+        context: gateContext,
+        targetUrl: commentUrl,
+      })
+    }
   }
 
   // Clean temporary worktrees under outputDir if any remain while keeping report.md & verdict.json.
