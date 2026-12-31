@@ -1,0 +1,22 @@
+{
+  "name": "@starcloud530/devil-ci",
+  "version": "0.1.0",
+  "description": "Nightmare-difficulty adversarial AI code review CI powered by Codex read-only sandboxes, 100% path coverage, fail-closed adjudication, and cross-round debt tracking.",
+  "type": "module",
+  "private": true,
+  "engines": {
+    "node": ">=22"
+  },
+  "bin": {
+    "devil-ci": "./dist/src/cli.js"
+  },
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "test": "npm run build && node --test dist/test/*.test.js"
+  },
+  "devDependencies": {
+    "@types/node": "^22.15.0",
+    "typescript": "^5.8.3"
+  }
+}

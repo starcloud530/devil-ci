@@ -1,0 +1,100 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "title": "DevilCiProsecutorReport",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema_version",
+    "lane",
+    "shard_index",
+    "rules_sha256",
+    "context_sha256",
+    "reviewed_paths",
+    "decision",
+    "summary",
+    "findings",
+    "prior_resolutions"
+  ],
+  "properties": {
+    "schema_version": {
+      "type": "integer",
+      "enum": [1]
+    },
+    "lane": {
+      "type": "string",
+      "enum": ["correctness", "test-audit", "contract-fact", "security-cost"]
+    },
+    "shard_index": {
+      "type": "integer",
+      "minimum": 0
+    },
+    "rules_sha256": {
+      "type": "string"
+    },
+    "context_sha256": {
+      "type": "string"
+    },
+    "reviewed_paths": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      }
+    },
+    "decision": {
+      "type": "string",
+      "enum": ["pass", "changes_requested", "needs_review"]
+    },
+    "summary": {
+      "type": "string"
+    },
+    "findings": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "id",
+          "path",
+          "line",
+          "priority",
+          "category",
+          "title",
+          "trigger",
+          "impact",
+          "evidence",
+          "required_fix",
+          "missing_test"
+        ],
+        "properties": {
+          "id": { "type": "string" },
+          "path": { "type": "string" },
+          "line": { "type": "integer", "minimum": 1 },
+          "priority": { "type": "integer", "minimum": 0, "maximum": 3 },
+          "category": { "type": "string" },
+          "title": { "type": "string" },
+          "trigger": { "type": "string" },
+          "impact": { "type": "string" },
+          "evidence": { "type": "string" },
+          "required_fix": { "type": "string" },
+          "missing_test": { "type": ["string", "null"] }
+        }
+      }
+    },
+    "prior_resolutions": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["prior_id", "status", "evidence"],
+        "properties": {
+          "prior_id": { "type": "string" },
+          "status": {
+            "type": "string",
+            "enum": ["resolved", "reopened", "regression", "not_applicable"]
+          },
+          "evidence": { "type": "string" }
+        }
+      }
+    }
+  }
+}

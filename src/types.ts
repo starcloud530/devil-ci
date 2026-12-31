@@ -1,0 +1,156 @@
+export type ReviewLane = 'correctness' | 'test-audit' | 'contract-fact' | 'security-cost'
+
+export type DevilMode = 'nightmare' | 'strict'
+
+export type FindingPriority = 0 | 1 | 2 | 3
+
+export type ProsecutorDecision = 'pass' | 'changes_requested' | 'needs_review'
+
+export type PriorResolutionStatus = 'resolved' | 'reopened' | 'regression' | 'not_applicable'
+
+export type JudgeVerdictKind = 'block' | 'dismiss' | 'insufficient'
+
+export type Finding = {
+  id: string
+  path: string
+  line: number
+  priority: FindingPriority
+  category: string
+  title: string
+  trigger: string
+  impact: string
+  evidence: string
+  required_fix: string
+  missing_test: string | null
+}
+
+export type PriorFinding = {
+  id: string
+  lane: ReviewLane
+  path: string
+  line: number
+  priority: FindingPriority
+  title: string
+  trigger: string
+  impact: string
+  evidence: string
+}
+
+export type PriorResolution = {
+  prior_id: string
+  status: PriorResolutionStatus
+  evidence: string
+}
+
+export type ProsecutorReport = {
+  schema_version: 1
+  lane: ReviewLane
+  shard_index: number
+  rules_sha256: string
+  context_sha256: string
+  reviewed_paths: string[]
+  decision: ProsecutorDecision
+  summary: string
+  findings: Finding[]
+  prior_resolutions: PriorResolution[]
+}
+
+export type JudgeAdjudication = {
+  finding_id: string
+  verdict: JudgeVerdictKind
+  confidence: number
+  final_priority: FindingPriority
+  reason: string
+  counter_evidence: string | null
+}
+
+export type JudgeReport = {
+  schema_version: 1
+  rules_sha256: string
+  context_sha256: string
+  summary: string
+  adjudications: JudgeAdjudication[]
+}
+
+export type PrBackground = {
+  number?: number
+  title: string
+  body: string
+  author?: string
+  url?: string
+}
+
+export type ReviewTaskShard = {
+  lane: ReviewLane
+  shardIndex: number
+  totalShards: number
+  assignedPaths: string[]
+  priorFindings: PriorFinding[]
+}
+
+export type ResolvedFindingDecision = {
+  finding: Finding
+  lane: ReviewLane
+  adjudication: JudgeAdjudication | null
+  blocking: boolean
+  blockReason: string
+}
+
+export type LaneExecutionRecord = {
+  lane: ReviewLane
+  shardIndex: number
+  status: 'passed' | 'findings' | 'failed'
+  assignedPaths: string[]
+  reviewedPaths: string[]
+  durationMs: number
+  error?: string
+  report?: ProsecutorReport
+}
+
+export type DevilConclusion = 'pass' | 'blocked' | 'error'
+
+export type DevilVerdict = {
+  schema_version: 1
+  conclusion: DevilConclusion
+  mode: DevilMode
+  base_sha: string
+  head_sha: string
+  merge_base_sha: string
+  review_tree_sha: string
+  rules_path: string | null
+  rules_sha256: string
+  context_sha256: string
+  changed_paths: string[]
+  target_only_paths: string[]
+  lanes: LaneExecutionRecord[]
+  blocking_findings: ResolvedFindingDecision[]
+  advisory_findings: ResolvedFindingDecision[]
+  dismissed_findings: ResolvedFindingDecision[]
+  unresolved_prior_ids: string[]
+  errors: string[]
+  duration_ms: number
+}
+
+export type DevilReviewOptions = {
+  repoPath: string
+  baseRef: string
+  headRef: string
+  outputDir: string
+  mode: DevilMode
+  rulesPath?: string
+  prBackground?: PrBackground
+  priorFindings?: PriorFinding[]
+  prosecutorModel?: string
+  prosecutorReasoningEffort?: string
+  judgeModel?: string
+  judgeReasoningEffort?: string
+  codexBinary?: string
+  apiKey?: string
+  apiBaseUrl?: string
+  timeoutMs?: number
+  maxPathsPerShard?: number
+  maxShardsPerLane?: number
+  concurrency?: number
+  skipMergeTree?: boolean
+  extraEnv?: Record<string, string>
+}

@@ -1,0 +1,226 @@
+name: Devil CI Review
+
+on:
+  workflow_call:
+    inputs:
+      mode:
+        description: "Review strictness: nightmare (blocks P0/P1/high-conf P2) or strict (blocks P0/P1)"
+        required: false
+        type: string
+        default: nightmare
+      rules_path:
+        description: "Relative path to repo-specific rules file (strictly loaded from base branch)"
+        required: false
+        type: string
+        default: .devilci/rules.md
+      prosecutor_model:
+        description: "Optional Codex model for Layer 1 prosecutors"
+        required: false
+        type: string
+        default: ""
+      prosecutor_effort:
+        description: "Reasoning effort for Layer 1 prosecutors (medium|high)"
+        required: false
+        type: string
+        default: high
+      judge_model:
+        description: "Optional Codex model for Layer 2 judge (defaults to prosecutor_model)"
+        required: false
+        type: string
+        default: ""
+      judge_effort:
+        description: "Reasoning effort for Layer 2 judge (medium|high)"
+        required: false
+        type: string
+        default: high
+      codex_version:
+        description: "Pinned @openai/codex npm version (or latest)"
+        required: false
+        type: string
+        default: latest
+      devil_ci_ref:
+        description: "Git ref of starcloud530/devil-ci engine to checkout"
+        required: false
+        type: string
+        default: main
+      timeout_minutes:
+        description: "Job timeout in minutes"
+        required: false
+        type: number
+        default: 20
+      max_paths_per_shard:
+        description: "Maximum files per prosecutor shard before auto-sharding"
+        required: false
+        type: number
+        default: 25
+      max_shards:
+        description: "Maximum shards per lane"
+        required: false
+        type: number
+        default: 4
+      concurrency:
+        description: "Max concurrent Codex prosecutor invocations"
+        required: false
+        type: number
+        default: 4
+    secrets:
+      OPENAI_API_KEY:
+        required: true
+      OPENAI_BASE_URL:
+        required: false
+      DEVIL_CI_CHECKOUT_TOKEN:
+        description: "PAT with contents:read on starcloud530/devil-ci if devil-ci repo is private"
+        required: false
+
+permissions:
+  contents: read
+  pull-requests: write
+
+jobs:
+  devil-review:
+    if: >-
+      github.event_name == 'pull_request'
+      && github.event.pull_request.draft == false
+      && github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-latest
+    timeout-minutes: ${{ inputs.timeout_minutes }}
+    steps:
+      - name: Check devil-override label
+        id: override
+        shell: bash
+        run: |
+          if echo '${{ toJson(github.event.pull_request.labels.*.name) }}' | grep -q '"devil-override"'; then
+            echo "active=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "active=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Checkout target repository (full history for merge-tree & base rules)
+        uses: actions/checkout@v4
+        with:
+          path: target-repo
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Fetch PR base and head commits
+        shell: bash
+        run: |
+          set -euo pipefail
+          git -C target-repo fetch --no-tags origin \
+            "${{ github.event.pull_request.base.sha }}" \
+            "${{ github.event.pull_request.head.sha }}"
+
+      - name: Checkout devil-ci engine
+        uses: actions/checkout@v4
+        with:
+          repository: starcloud530/devil-ci
+          ref: ${{ inputs.devil_ci_ref }}
+          path: devil-ci-engine
+          token: ${{ secrets.DEVIL_CI_CHECKOUT_TOKEN || github.token }}
+          persist-credentials: false
+
+      - name: Setup Node 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Build devil-ci engine
+        working-directory: devil-ci-engine
+        run: |
+          npm ci --ignore-scripts
+          npm run build
+
+      - name: Install @openai/codex CLI
+        run: npm install -g "@openai/codex@${{ inputs.codex_version }}" && codex --version
+
+      - name: Fetch prior Devil CI PR comment (cross-round debt tracking)
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p "${RUNNER_TEMP}/devil-ci"
+          gh api --paginate \
+            "repos/${GITHUB_REPOSITORY}/issues/${{ github.event.pull_request.number }}/comments" \
+            --jq '[.[] | select(.body | contains("<!-- devil-ci:state:v1"))] | last | .body // ""' \
+            > "${RUNNER_TEMP}/devil-ci/prior-comment.md" || true
+          node devil-ci-engine/dist/src/cli.js extract-priors \
+            --input "${RUNNER_TEMP}/devil-ci/prior-comment.md" \
+            --output "${RUNNER_TEMP}/devil-ci/priors.json"
+
+      - name: Run Devil CI Review
+        id: review
+        continue-on-error: true
+        env:
+          OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
+          OPENAI_BASE_URL: ${{ secrets.OPENAI_BASE_URL }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          ARGS=(
+            review
+            --repo "${GITHUB_WORKSPACE}/target-repo"
+            --base "${{ github.event.pull_request.base.sha }}"
+            --head "${{ github.event.pull_request.head.sha }}"
+            --output "${RUNNER_TEMP}/devil-ci/out"
+            --mode "${{ inputs.mode }}"
+            --rules-path "${{ inputs.rules_path }}"
+            --pr-event "${GITHUB_EVENT_PATH}"
+            --prior-findings "${RUNNER_TEMP}/devil-ci/priors.json"
+            --prosecutor-effort "${{ inputs.prosecutor_effort }}"
+            --judge-effort "${{ inputs.judge_effort }}"
+            --max-paths-per-shard "${{ inputs.max_paths_per_shard }}"
+            --max-shards "${{ inputs.max_shards }}"
+            --concurrency "${{ inputs.concurrency }}"
+          )
+          if [ -n "${{ inputs.prosecutor_model }}" ]; then
+            ARGS+=(--prosecutor-model "${{ inputs.prosecutor_model }}")
+          fi
+          if [ -n "${{ inputs.judge_model }}" ]; then
+            ARGS+=(--judge-model "${{ inputs.judge_model }}")
+          fi
+          set +e
+          node devil-ci-engine/dist/src/cli.js "${ARGS[@]}"
+          RC=$?
+          set -e
+          echo "exit_code=${RC}" >> "$GITHUB_OUTPUT"
+          exit "${RC}"
+
+      - name: Publish Step Summary & PR Comment
+        if: always()
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          SUMMARY="${RUNNER_TEMP}/devil-ci/out/summary.md"
+          if [ ! -f "$SUMMARY" ]; then
+            printf '## 💥 Devil CI 执行异常\n\n未能生成审查报告，请查看 Actions 日志与上传产物。\n' > "$SUMMARY"
+          fi
+          cat "$SUMMARY" >> "$GITHUB_STEP_SUMMARY"
+          gh pr comment "${{ github.event.pull_request.number }}" \
+            --repo "${GITHUB_REPOSITORY}" \
+            --body-file "$SUMMARY" || true
+
+      - name: Upload Devil CI evidence artifacts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: devil-ci-evidence-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/devil-ci/out
+          if-no-files-found: ignore
+          retention-days: 14
+
+      - name: Enforce blocking gate
+        shell: bash
+        run: |
+          RC="${{ steps.review.outputs.exit_code }}"
+          if [ "$RC" = "0" ]; then
+            exit 0
+          fi
+          if [ "${{ steps.override.outputs.active }}" = "true" ]; then
+            echo "::warning::Devil CI exited with code ${RC}, bypassed via devil-override label. Audit trail recorded in PR comment."
+            exit 0
+          fi
+          echo "::error::Devil CI blocked this PR (exit code ${RC}). Fix all blocking findings or resolve execution errors."
+          exit "${RC:-2}"
