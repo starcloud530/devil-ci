@@ -71,6 +71,10 @@ export async function runCodexReadOnly(options: CodexExecOptions): Promise<Codex
     'exec',
     '--sandbox', 'read-only',
     '--skip-git-repo-check',
+    '--ephemeral',
+    '--ignore-user-config',
+    '--no-read-memories',
+    '--web-search', 'disabled',
     '--output-schema', resolve(options.schemaPath),
     '-o', resolve(options.outputJsonPath),
   ]
@@ -78,7 +82,7 @@ export async function runCodexReadOnly(options: CodexExecOptions): Promise<Codex
     args.push('-m', options.model.trim())
   }
   if (options.reasoningEffort?.trim()) {
-    args.push('-c', `model_reasoning_effort="${options.reasoningEffort.trim()}"`)
+    args.push('--effort', options.reasoningEffort.trim())
   }
   args.push('-')
 
