@@ -78,7 +78,7 @@ permissions:
 
 jobs:
   plan:
-    name: "魔鬼审阅 · 1. 路由规划与旧债拉取"
+    name: "1. Plan"
     if: >-
       github.event_name == 'pull_request'
       && github.event.pull_request.draft == false
@@ -189,7 +189,7 @@ jobs:
           retention-days: 7
 
   lane-correctness:
-    name: "魔鬼审阅 · 2. 逻辑与并发 (Correctness)"
+    name: "2. Correctness"
     needs: plan
     if: needs.plan.outputs.run_correctness == 'true'
     runs-on: ubuntu-latest
@@ -241,7 +241,7 @@ jobs:
           retention-days: 7
 
   lane-test-audit:
-    name: "魔鬼审阅 · 3. 测试打假 (Test Audit)"
+    name: "3. Test Audit"
     needs: plan
     if: needs.plan.outputs.run_test_audit == 'true'
     runs-on: ubuntu-latest
@@ -293,7 +293,7 @@ jobs:
           retention-days: 7
 
   lane-contract-fact:
-    name: "魔鬼审阅 · 4. 契约与事实核查 (Fact Audit)"
+    name: "4. Fact Audit"
     needs: plan
     if: needs.plan.outputs.run_contract_fact == 'true'
     runs-on: ubuntu-latest
@@ -345,7 +345,7 @@ jobs:
           retention-days: 7
 
   lane-security-cost:
-    name: "魔鬼审阅 · 5. 安全与成本 (Security & Cost)"
+    name: "5. Security & Cost"
     needs: plan
     if: needs.plan.outputs.run_security_cost == 'true'
     runs-on: ubuntu-latest
@@ -397,7 +397,7 @@ jobs:
           retention-days: 7
 
   judge:
-    name: "魔鬼裁决 · 6. 法官二审、费用账单与总门禁"
+    name: "6. Judge & Gate"
     needs: [plan, lane-correctness, lane-test-audit, lane-contract-fact, lane-security-cost]
     if: >-
       always()
