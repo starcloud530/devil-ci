@@ -177,10 +177,14 @@ async function main(): Promise<void> {
     } else {
       const g = snapshot.agyGemini
       const c = snapshot.agyClaude
+      const cq = snapshot.codexQuota
+      const codexPctText = cq?.primary
+        ? `${cq.planType ? `${cq.planType.toUpperCase()} ` : ''}${cq.primary.windowLabel}余 ${cq.primary.remainingPct}%`
+        : '暂无近期会话额度快照'
       process.stdout.write([
         `反重力 Gemini:     5h ${g?.fiveHourPct ?? '—'}% | 周 ${g?.weeklyPct ?? '—'}%`,
         `反重力 Claude/GPT: 5h ${c?.fiveHourPct ?? '—'}% | 周 ${c?.weeklyPct ?? '—'}%`,
-        `本机 Codex:        ${snapshot.codexBinary ? `已就绪 (${snapshot.codexBinary})` : 'CLI未在PATH'} (auth=${snapshot.codexLoggedIn ? '已登录' : '未登录'}, 今日 ${snapshot.codexTodayRuns} 次)`,
+        `本机 Codex:        ${snapshot.codexBinary ? `已就绪 (${codexPctText})` : 'CLI未在PATH'} (auth=${snapshot.codexLoggedIn ? '已登录' : '未登录'}, 今日 ${snapshot.codexTodayRuns} 次)`,
         `OpenAI 赠金:       ${snapshot.openaiApiConfigured ? `本月已用 $${snapshot.openaiMonthlyEstimatedUsd.toFixed(2)} / $${snapshot.openaiMonthlyBudgetUsd}` : '未配置 OPENAI_API_KEY'}`,
         `默认推荐通道:      ${formatChannelShortLabel(snapshot.recommended)} (${snapshot.recommendedReason})`,
         '',

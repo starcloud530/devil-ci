@@ -21,20 +21,32 @@ function fmtAgyLine(label: string, group: AgyGroupQuota | null): string {
   if (!group) return `**${label}**：暂不可用`
   const h5 = group.fiveHourPct !== null ? `${group.fiveHourPct}%` : '—'
   const wk = group.weeklyPct !== null ? `${group.weeklyPct}%` : '—'
-  return `**${label}**：5h 余 **${h5}** ｜ 周余 **${wk}**`
+  return `**${label}**：5h **${h5}** ｜ 周 **${wk}**`
 }
 
 function fmtCodexLine(q: QuotaSnapshot): string {
-  if (!q.codexLoggedIn) return '**本机 Codex**：未检测到 `~/.codex` 登录态'
-  if (!q.codexBinary) return `**本机 Codex**：已登录（CLI 未在 PATH · 今日 ${q.codexTodayRuns} 次）`
-  const state = q.codexRateLimitedRecently ? '⚠️ 近期限流' : '✅ 可用'
-  return `**本机 Codex**：${state}（今日已跑 ${q.codexTodayRuns} 次）`
+  if (!q.codexLoggedIn) return '**Codex**：未登录'
+  if (!q.codexBinary) return '**Codex**：未找到 CLI'
+  const plan = q.codexQuota?.planType ? ` ${q.codexQuota.planType.toUpperCase()}` : ''
+  const parts: string[] = []
+  if (q.codexQuota?.primary) {
+    parts.push(`${q.codexQuota.primary.windowLabel}余 **${q.codexQuota.primary.remainingPct}%**`)
+  }
+  if (q.codexQuota?.secondary) {
+    parts.push(`${q.codexQuota.secondary.windowLabel}余 **${q.codexQuota.secondary.remainingPct}%**`)
+  }
+  if (parts.length > 0) {
+    const warn = q.codexRateLimitedRecently ? ' ⚠️' : ''
+    return `**Codex${plan}**：${parts.join(' ｜ ')}${warn}`
+  }
+  const state = q.codexRateLimitedRecently ? '⚠️ 限流' : '✅ 可用'
+  return `**Codex${plan}**：${state}（今日 ${q.codexTodayRuns} 次）`
 }
 
 function fmtOpenAiLine(q: QuotaSnapshot): string {
-  if (!q.openaiApiConfigured) return '**OpenAI API 赠金**：未配置 `OPENAI_API_KEY`'
+  if (!q.openaiApiConfigured) return '**OpenAI 赠金**：未配置'
   const rem = Math.max(0, q.openaiMonthlyBudgetUsd - q.openaiMonthlyEstimatedUsd)
-  return `**OpenAI 赠金**：本月已用 \$${q.openaiMonthlyEstimatedUsd.toFixed(2)} ｜ 估余 **\$${rem.toFixed(1)}**`
+  return `**OpenAI 赠金**：余 **\$${rem.toFixed(1)}**（已用 \$${q.openaiMonthlyEstimatedUsd.toFixed(2)}）`
 }
 
 function makeButton(
@@ -156,9 +168,9 @@ export function buildApprovalCard(params: {
                 {
                   tag: 'markdown',
                   content: [
-                    '**本机套餐实时额度**',
-                    fmtAgyLine('反重力 Gemini', quota.agyGemini),
-                    fmtAgyLine('反重力 Claude/GPT', quota.agyClaude),
+                    '**反重力套餐额度**',
+                    fmtAgyLine('Gemini', quota.agyGemini),
+                    fmtAgyLine('Claude', quota.agyClaude),
                   ].join('\n'),
                 },
               ],
@@ -172,7 +184,7 @@ export function buildApprovalCard(params: {
                 {
                   tag: 'markdown',
                   content: [
-                    '**备用通道状态**',
+                    '**Codex & 云端额度**',
                     fmtCodexLine(quota),
                     fmtOpenAiLine(quota),
                   ].join('\n'),
@@ -183,52 +195,64 @@ export function buildApprovalCard(params: {
         },
         {
           tag: 'markdown',
-          content: `<font color='grey'>推荐通道：${quota.recommendedReason}。点击下方任意按钮由你本人派发执行，不点不会消耗任何额度。</font>`,
+          content: `<font color='grey'>推荐：${quota.recommendedReason}。点击按钮开始审阅，不点不扣额度。</font>`,
         },
         makeButton(
-          `批准执行（自动选有额度：${recLabel}）`,
+          `批准执行（推荐：${recLabel}）`,
           { ...basePayload, choice: 'auto' },
           'primary_filled',
           'fill',
         ),
         {
           tag: 'column_set',
-          flex_mode: 'flow',
+          flex_mode: 'none',
           horizontal_spacing: '8px',
           columns: [
             {
               tag: 'column',
-              width: 'auto',
+              width: 'weighted',
+              weight: 1,
               elements: [
-                makeButton('反重力 Gemini', { ...basePayload, choice: 'agy-gemini' }, 'default'),
+                makeButton('反重力 Gemini', { ...basePayload, choice: 'agy-gemini' }, 'default', 'fill'),
               ],
             },
             {
               tag: 'column',
-              width: 'auto',
+              width: 'weighted',
+              weight: 1,
               elements: [
-                makeButton('反重力 Claude/GPT', { ...basePayload, choice: 'agy-claude' }, 'default'),
+                makeButton('反重力 Claude', { ...basePayload, choice: 'agy-claude' }, 'default', 'fill'),
+              ],
+            },
+          ],
+        },
+        {
+          tag: 'column_set',
+          flex_mode: 'none',
+          horizontal_spacing: '8px',
+          columns: [
+            {
+              tag: 'column',
+              width: 'weighted',
+              weight: 1,
+              elements: [
+                makeButton('Codex', { ...basePayload, choice: 'codex-local' }, 'default', 'fill'),
               ],
             },
             {
               tag: 'column',
-              width: 'auto',
+              width: 'weighted',
+              weight: 1,
               elements: [
-                makeButton('本机 Codex', { ...basePayload, choice: 'codex-local' }, 'default'),
+                makeButton('OpenAI 赠金', { ...basePayload, choice: 'openai-api' }, 'default', 'fill'),
               ],
             },
             {
               tag: 'column',
-              width: 'auto',
+              width: 'weighted',
+              weight: 1,
               elements: [
-                makeButton('OpenAI 赠金', { ...basePayload, choice: 'openai-api' }, 'default'),
-              ],
-            },
-            {
-              tag: 'column',
-              width: 'auto',
-              elements: [
-                makeButton('跳过本次', { ...basePayload, choice: 'skip' }, 'danger'),
+                makeButton('跳过', { ...basePayload, choice: 'skip' }, 'danger', 'fill'),
               ],
             },
           ],

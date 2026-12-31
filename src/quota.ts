@@ -1,5 +1,5 @@
 import { execFile } from 'node:child_process'
-import { access, mkdir, readFile, writeFile } from 'node:fs/promises'
+import { access, mkdir, open, readdir, readFile, stat, writeFile } from 'node:fs/promises'
 import { homedir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { promisify } from 'node:util'
@@ -37,6 +37,22 @@ export type QuotaLedger = {
   monthlyOpenAiEstimatedUsd: Record<string, number>
 }
 
+export type CodexWindowQuota = {
+  windowLabel: string
+  windowMinutes: number
+  usedPct: number
+  remainingPct: number
+  resetsAt?: string
+}
+
+export type CodexQuota = {
+  planType: string | null
+  primary: CodexWindowQuota | null
+  secondary: CodexWindowQuota | null
+  minRemainingPct: number | null
+  capturedAt?: string
+}
+
 export type QuotaSnapshot = {
   capturedAt: string
   agyAvailable: boolean
@@ -46,6 +62,7 @@ export type QuotaSnapshot = {
   agyClaude: AgyGroupQuota | null
   codexBinary: string | null
   codexLoggedIn: boolean
+  codexQuota: CodexQuota | null
   codexTodayRuns: number
   codexRateLimitedRecently: boolean
   openaiApiConfigured: boolean
@@ -234,39 +251,181 @@ export function parseAgyUsageJson(rawStdout: string): {
   return { gemini, claude }
 }
 
+function formatWindowLabel(windowMinutes: number): string {
+  if (windowMinutes >= 10080) return '周'
+  if (windowMinutes >= 1440) return `${Math.round(windowMinutes / 1440)}天`
+  if (windowMinutes >= 60) return `${Math.round(windowMinutes / 60)}h`
+  return `${windowMinutes}m`
+}
+
+function parseCodexWindow(
+  raw: unknown,
+  nowSec: number,
+): CodexWindowQuota | null {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null
+  const r = raw as Record<string, unknown>
+  if (typeof r.used_percent !== 'number' || typeof r.window_minutes !== 'number') return null
+  const resetsAtSec = typeof r.resets_at === 'number' ? r.resets_at : null
+  const expired = resetsAtSec !== null && nowSec >= resetsAtSec
+  const usedPct = expired ? 0 : Math.min(100, Math.max(0, Math.round(r.used_percent)))
+  const remainingPct = 100 - usedPct
+  return {
+    windowLabel: formatWindowLabel(r.window_minutes),
+    windowMinutes: r.window_minutes,
+    usedPct,
+    remainingPct,
+    resetsAt: resetsAtSec ? new Date(resetsAtSec * 1000).toISOString() : undefined,
+  }
+}
+
+export function parseCodexRolloutRateLimits(tailText: string, now = new Date()): CodexQuota | null {
+  const nowSec = now.getTime() / 1000
+  const lines = tailText.split(/\r?\n/)
+  for (let i = lines.length - 1; i >= 0; i -= 1) {
+    const line = lines[i]?.trim()
+    if (!line || !line.startsWith('{') || !line.includes('rate_limits')) continue
+    try {
+      const parsed = JSON.parse(line) as {
+        timestamp?: string
+        payload?: {
+          type?: string
+          rate_limits?: {
+            limit_id?: string
+            plan_type?: string | null
+            primary?: unknown
+            secondary?: unknown
+          }
+        }
+      }
+      const rl = parsed.payload?.rate_limits
+      if (!rl) continue
+      if (rl.limit_id && rl.limit_id !== 'codex') continue
+      const primary = parseCodexWindow(rl.primary, nowSec)
+      const secondary = parseCodexWindow(rl.secondary, nowSec)
+      if (!primary && !secondary) continue
+      const vals = [primary?.remainingPct, secondary?.remainingPct].filter((v): v is number => typeof v === 'number')
+      return {
+        planType: typeof rl.plan_type === 'string' ? rl.plan_type : null,
+        primary,
+        secondary,
+        minRemainingPct: vals.length > 0 ? Math.min(...vals) : null,
+        capturedAt: typeof parsed.timestamp === 'string' ? parsed.timestamp : undefined,
+      }
+    } catch {
+      continue
+    }
+  }
+  return null
+}
+
+async function readTailBytes(filePath: string, maxBytes = 128 * 1024): Promise<string> {
+  const fh = await open(filePath, 'r')
+  try {
+    const st = await fh.stat()
+    const size = st.size
+    const start = Math.max(0, size - maxBytes)
+    const length = size - start
+    if (length <= 0) return ''
+    const buf = Buffer.allocUnsafe(length)
+    await fh.read(buf, 0, length, start)
+    return buf.toString('utf8')
+  } finally {
+    await fh.close()
+  }
+}
+
+async function findRecentCodexRollouts(codexHome: string, limit = 6): Promise<string[]> {
+  const sessionsRoot = join(codexHome, 'sessions')
+  const files: Array<{ path: string; mtimeMs: number }> = []
+  const walk = async (dir: string, depth: number): Promise<void> => {
+    if (depth > 4) return
+    let entries
+    try {
+      entries = await readdir(dir, { withFileTypes: true })
+    } catch {
+      return
+    }
+    // Sort descending so newest YYYY/MM/DD directories are inspected first.
+    entries.sort((a, b) => b.name.localeCompare(a.name))
+    const dirsToVisit = depth < 3 ? entries.filter((e) => e.isDirectory()).slice(0, 3) : []
+    for (const entry of entries) {
+      if (entry.isFile() && entry.name.endsWith('.jsonl')) {
+        const full = join(dir, entry.name)
+        try {
+          const st = await stat(full)
+          files.push({ path: full, mtimeMs: st.mtimeMs })
+        } catch {
+          // Ignore disappeared file.
+        }
+      }
+    }
+    for (const d of dirsToVisit) {
+      await walk(join(dir, d.name), depth + 1)
+    }
+  }
+  await walk(sessionsRoot, 0)
+  files.sort((a, b) => b.mtimeMs - a.mtimeMs)
+  return files.slice(0, limit).map((f) => f.path)
+}
+
+export async function readLocalCodexQuota(codexHome: string, now = new Date()): Promise<CodexQuota | null> {
+  const candidates = await findRecentCodexRollouts(codexHome, 6)
+  for (const file of candidates) {
+    try {
+      const tail = await readTailBytes(file)
+      const quota = parseCodexRolloutRateLimits(tail, now)
+      if (quota) return quota
+    } catch {
+      continue
+    }
+  }
+  return null
+}
+
 export function chooseRecommendedChannel(input: {
   agyGemini: AgyGroupQuota | null
   agyClaude: AgyGroupQuota | null
   codexReady: boolean
+  codexRemainingPct?: number | null
   codexRateLimitedRecently: boolean
   openaiApiConfigured: boolean
 }): { channel: Exclude<ReviewChannelId, 'auto'>; reason: string } {
   const claudeMin = input.agyClaude?.minPct ?? -1
   const geminiMin = input.agyGemini?.minPct ?? -1
+  const codexMin = input.codexReady && !input.codexRateLimitedRecently
+    ? (typeof input.codexRemainingPct === 'number' ? input.codexRemainingPct : -1)
+    : -1
 
-  if (claudeMin >= 15 || geminiMin >= 15) {
-    if (claudeMin >= geminiMin) {
-      return {
-        channel: 'agy-claude',
-        reason: `反重力 Claude/GPT 剩余 ${claudeMin}%（最充裕）`,
-      }
-    }
+  const candidates: Array<{ channel: Exclude<ReviewChannelId, 'auto'>; pct: number; label: string }> = [
+    { channel: 'agy-claude', pct: claudeMin, label: '反重力 Claude' },
+    { channel: 'agy-gemini', pct: geminiMin, label: '反重力 Gemini' },
+    { channel: 'codex-local', pct: codexMin, label: '本机 Codex' },
+  ]
+  const ranked = candidates.filter((c) => c.pct >= 15)
+
+  if (ranked.length > 0) {
+    ranked.sort((a, b) => b.pct - a.pct)
+    const best = ranked[0]!
     return {
-      channel: 'agy-gemini',
-      reason: `反重力 Gemini 剩余 ${geminiMin}%（最充裕）`,
+      channel: best.channel,
+      reason: `${best.label} 剩余 ${best.pct}%（最充裕）`,
     }
   }
-  if (input.codexReady && !input.codexRateLimitedRecently) {
+  if (input.codexReady && !input.codexRateLimitedRecently && (input.codexRemainingPct === null || input.codexRemainingPct === undefined)) {
     return {
       channel: 'codex-local',
       reason: '反重力额度偏低，自动切本机 Codex 套餐',
     }
   }
-  if (claudeMin > 0 || geminiMin > 0) {
-    const pick = claudeMin >= geminiMin ? 'agy-claude' : 'agy-gemini'
+  if (claudeMin > 0 || geminiMin > 0 || codexMin > 0) {
+    const best = [
+      { channel: 'agy-claude' as const, pct: claudeMin, label: '反重力 Claude' },
+      { channel: 'agy-gemini' as const, pct: geminiMin, label: '反重力 Gemini' },
+      { channel: 'codex-local' as const, pct: codexMin, label: '本机 Codex' },
+    ].sort((a, b) => b.pct - a.pct)[0]!
     return {
-      channel: pick,
-      reason: `反重力仍有剩余额度 (${Math.max(claudeMin, geminiMin)}%)`,
+      channel: best.channel,
+      reason: `${best.label} 仍有剩余额度 (${best.pct}%)`,
     }
   }
   if (input.openaiApiConfigured) {
@@ -308,9 +467,11 @@ export async function inspectLocalQuota(options?: {
     agyError = err instanceof Error ? err.message : String(err)
   }
 
+  const codexHome = process.env.CODEX_HOME || join(homedir(), '.codex')
   const codexBinary = await findCodexBinary()
-  const codexAuthPath = join(process.env.CODEX_HOME || join(homedir(), '.codex'), 'auth.json')
+  const codexAuthPath = join(codexHome, 'auth.json')
   const codexLoggedIn = await fileExists(codexAuthPath)
+  const codexQuota = codexLoggedIn ? await readLocalCodexQuota(codexHome, now) : null
   const codexTodayRuns = todayEntry?.codexLocalRuns ?? 0
   const lastLimitedMs = todayEntry?.codexLastRateLimitedAt ? Date.parse(todayEntry.codexLastRateLimitedAt) : 0
   const codexRateLimitedRecently = lastLimitedMs > 0 && (now.getTime() - lastLimitedMs) < 3 * 60 * 60 * 1000
@@ -322,6 +483,7 @@ export async function inspectLocalQuota(options?: {
     agyGemini,
     agyClaude,
     codexReady,
+    codexRemainingPct: codexQuota?.minRemainingPct ?? null,
     codexRateLimitedRecently,
     openaiApiConfigured,
   })
@@ -335,6 +497,7 @@ export async function inspectLocalQuota(options?: {
     agyClaude,
     codexBinary,
     codexLoggedIn,
+    codexQuota,
     codexTodayRuns,
     codexRateLimitedRecently,
     openaiApiConfigured,

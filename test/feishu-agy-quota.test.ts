@@ -15,6 +15,7 @@ import {
 import {
   chooseRecommendedChannel,
   parseAgyUsageJson,
+  parseCodexRolloutRateLimits,
   readQuotaLedger,
   recordChannelRun,
   resolveChannelConfig,
@@ -105,6 +106,12 @@ test('Feishu Card 2.0 builders produce valid schema 2.0 cards with callback beha
     agyClaude: { name: 'Claude and GPT models', fiveHourPct: 100, weeklyPct: 100, minPct: 100 },
     codexBinary: '/opt/homebrew/bin/codex',
     codexLoggedIn: true,
+    codexQuota: {
+      planType: 'pro',
+      primary: { windowLabel: '周', windowMinutes: 10080, usedPct: 80, remainingPct: 20 },
+      secondary: null,
+      minRemainingPct: 20,
+    },
     codexTodayRuns: 1,
     codexRateLimitedRecently: false,
     openaiApiConfigured: true,
@@ -139,6 +146,8 @@ test('Feishu Card 2.0 builders produce valid schema 2.0 cards with callback beha
   assert.match(serialized, /"choice":"skip"/)
   assert.match(serialized, /\$1\.37/)
   assert.match(serialized, /\$198\.6/)
+  assert.match(serialized, /Codex PRO/)
+  assert.match(serialized, /周余 \*\*20%\*\*/)
 
   const running = buildRunningCard({
     repo: pr.repo,
@@ -243,6 +252,22 @@ process.stdout.write(JSON.stringify({
   } finally {
     await rm(dir, { recursive: true, force: true })
   }
+})
+
+test('parseCodexRolloutRateLimits reads latest codex rate_limits and handles reset windows', () => {
+  const activeJsonl = [
+    JSON.stringify({ timestamp: '2026-12-31T14:00:00Z', payload: { type: 'token_count', rate_limits: { limit_id: 'codex', plan_type: 'pro', primary: { used_percent: 79.0, window_minutes: 10080, resets_at: 1799204321 }, secondary: null } } }),
+    JSON.stringify({ timestamp: '2026-12-31T14:32:10Z', payload: { type: 'token_count', rate_limits: { limit_id: 'codex', plan_type: 'pro', primary: { used_percent: 80.0, window_minutes: 10080, resets_at: 1799204321 }, secondary: null } } }),
+  ].join('\n')
+  const parsed = parseCodexRolloutRateLimits(activeJsonl, new Date('2026-12-31T14:35:00Z'))
+  assert.equal(parsed?.planType, 'pro')
+  assert.equal(parsed?.primary?.windowLabel, '周')
+  assert.equal(parsed?.primary?.remainingPct, 20)
+  assert.equal(parsed?.minRemainingPct, 20)
+
+  // After reset timestamp, remainingPct resets to 100%.
+  const afterReset = parseCodexRolloutRateLimits(activeJsonl, new Date((1799204321 + 60) * 1000))
+  assert.equal(afterReset?.primary?.remainingPct, 100)
 })
 
 test('recordChannelRun persists daily counts and monthly OpenAI spend', async () => {
