@@ -41,6 +41,25 @@ export function redactSecrets(text: string, secrets: readonly (string | undefine
   return out
 }
 
+function extractCodexJsonlError(stdout: string): string | null {
+  let lastError: string | null = null
+  for (const rawLine of stdout.split(/\r?\n/)) {
+    const line = rawLine.trim()
+    if (!line || !line.startsWith('{')) continue
+    try {
+      const parsed = JSON.parse(line) as { type?: unknown; message?: unknown; error?: { message?: unknown } }
+      if (parsed.type === 'turn.failed' && typeof parsed.error?.message === 'string') {
+        lastError = parsed.error.message
+      } else if (parsed.type === 'error' && typeof parsed.message === 'string') {
+        lastError = parsed.message
+      }
+    } catch {
+      continue
+    }
+  }
+  return lastError
+}
+
 export async function runCodexReadOnly(options: CodexExecOptions): Promise<CodexExecResult> {
   const started = Date.now()
   const workDir = resolve(options.workDir)
@@ -54,6 +73,11 @@ export async function runCodexReadOnly(options: CodexExecOptions): Promise<Codex
     mkdir(codexHome, { recursive: true, mode: 0o700 }),
     mkdir(dirname(resolve(options.outputJsonPath)), { recursive: true, mode: 0o700 }),
   ])
+  await writeFile(
+    join(codexHome, 'config.toml'),
+    'approval_policy = "never"\nsandbox_mode = "read-only"\n',
+    { encoding: 'utf8', mode: 0o600 },
+  )
 
   const env: NodeJS.ProcessEnv = {
     ...isolatedGitEnv(process.env),
@@ -65,7 +89,10 @@ export async function runCodexReadOnly(options: CodexExecOptions): Promise<Codex
     CODEX_HOME: codexHome,
     DEVIL_CI_LABEL: options.label,
   }
-  if (options.apiKey) env.OPENAI_API_KEY = options.apiKey
+  if (options.apiKey) {
+    env.CODEX_API_KEY = options.apiKey
+    env.OPENAI_API_KEY = options.apiKey
+  }
   if (options.apiBaseUrl) env.OPENAI_BASE_URL = options.apiBaseUrl
 
   const args: string[] = [
@@ -105,7 +132,7 @@ export async function runCodexReadOnly(options: CodexExecOptions): Promise<Codex
     },
   )
 
-  const secrets = [options.apiKey, process.env.OPENAI_API_KEY, process.env.GITHUB_TOKEN]
+  const secrets = [options.apiKey, process.env.CODEX_API_KEY, process.env.OPENAI_API_KEY, process.env.GITHUB_TOKEN]
   await Promise.all([
     writeFile(stdoutPath, redactSecrets(stdout, secrets), { encoding: 'utf8', mode: 0o600 }),
     writeFile(stderrPath, redactSecrets(stderr, secrets), { encoding: 'utf8', mode: 0o600 }),
@@ -117,8 +144,9 @@ export async function runCodexReadOnly(options: CodexExecOptions): Promise<Codex
     throw new Error(`codex_timeout: ${options.label} 超时 (${Math.round(options.timeoutMs / 1000)}s)`)
   }
   if (code !== 0) {
-    const tail = redactSecrets(stderr || stdout, secrets).trim().slice(-600)
-    throw new Error(`codex_failed: ${options.label} 退出码 ${code}${tail ? ` | ${tail}` : ''}`)
+    const jsonlError = extractCodexJsonlError(stdout)
+    const detail = redactSecrets(jsonlError || stderr || stdout, secrets).trim().slice(-600)
+    throw new Error(`codex_failed: ${options.label} 退出码 ${code}${detail ? ` | ${detail}` : ''}`)
   }
 
   let rawText: string
