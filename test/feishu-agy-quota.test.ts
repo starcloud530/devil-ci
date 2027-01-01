@@ -204,7 +204,7 @@ test('Feishu Card 2.0 builders produce valid schema 2.0 cards with callback beha
   assert.match(JSON.stringify(resultCard), /审阅放行/)
 })
 
-test('runAgyReadOnly invokes agy CLI via stdin with json-schema and captures $0 usage', async () => {
+test('runAgyReadOnly omits --effort for effort-suffixed models, retries on --effort unsupported, and captures $0 usage', async () => {
   const dir = await mkdtemp(join(tmpdir(), 'devil-ci-agy-test-'))
   try {
     const mockAgy = join(dir, 'mock-agy.mjs')
@@ -221,10 +221,16 @@ if (!args.includes('--json-schema') || !args.includes('--sandbox') || !stdin.inc
   process.stderr.write('bad args or stdin\\n')
   process.exit(2)
 }
+const modelIdx = args.indexOf('--model')
+const model = modelIdx >= 0 ? args[modelIdx + 1] : ''
+if (args.includes('--effort')) {
+  process.stderr.write(\`error: invalid model selection (--model "\${model}" --effort "medium"): --effort is not supported for model "\${model}"\\n\`)
+  process.exit(1)
+}
 process.stdout.write(JSON.stringify({
   status: 'SUCCESS',
-  response: JSON.stringify({ ok: true, echoed: 'yes' }),
-  structured_output: { ok: true, echoed: 'yes' },
+  response: JSON.stringify({ ok: true, echoed: 'yes', model }),
+  structured_output: { ok: true, echoed: 'yes', model },
   usage: { input_tokens: 1200, output_tokens: 80, thinking_tokens: 40, cache_read_tokens: 600 },
 }) + '\\n')
 `,
@@ -232,23 +238,77 @@ process.stdout.write(JSON.stringify({
     )
     await chmod(mockAgy, 0o755)
 
+    // 1. Model with embedded effort suffix must NOT pass --effort
     const res = await runAgyReadOnly({
       agyBinary: mockAgy,
       checkoutDir: dir,
-      workDir: join(dir, 'work'),
+      workDir: join(dir, 'work1'),
       schemaPath,
       outputJsonPath: outPath,
       prompt: 'hello-prosecutor',
       model: 'claude-sonnet-5-5-medium',
       reasoningEffort: 'medium',
       timeoutMs: 30_000,
-      label: 'test-agy',
+      label: 'test-agy-suffixed',
     })
-    assert.deepEqual(res.rawJson, { ok: true, echoed: 'yes' })
+    assert.deepEqual(res.rawJson, { ok: true, echoed: 'yes', model: 'claude-sonnet-5-5-medium' })
     assert.equal(res.usage.estimated_cost_usd, 0)
     assert.equal(res.usage.input_tokens, 1200)
     assert.equal(res.usage.cached_input_tokens, 600)
     assert.equal(res.usage.output_tokens, 120)
+
+    // 2. Model without suffix that still rejects --effort must auto-retry once without --effort
+    const resRetry = await runAgyReadOnly({
+      agyBinary: mockAgy,
+      checkoutDir: dir,
+      workDir: join(dir, 'work2'),
+      schemaPath,
+      outputJsonPath: outPath,
+      prompt: 'hello-prosecutor',
+      model: 'gemini-pro-orchestrator-neon',
+      reasoningEffort: 'medium',
+      timeoutMs: 30_000,
+      label: 'test-agy-retry',
+    })
+    assert.deepEqual(resRetry.rawJson, { ok: true, echoed: 'yes', model: 'gemini-pro-orchestrator-neon' })
+
+    // 3. Transient empty structured_output on attempt 1 must auto-retry once after backoff and succeed
+    const flakyAgy = join(dir, 'flaky-agy.mjs')
+    const counterFile = join(dir, 'flaky.count')
+    await writeFile(
+      flakyAgy,
+      `#!/usr/bin/env node
+import { existsSync, readFileSync, writeFileSync } from 'node:fs'
+readFileSync(0, 'utf8')
+const count = existsSync(${JSON.stringify(counterFile)}) ? Number(readFileSync(${JSON.stringify(counterFile)}, 'utf8')) : 0
+writeFileSync(${JSON.stringify(counterFile)}, String(count + 1), 'utf8')
+if (count === 0) {
+  process.stdout.write(JSON.stringify({ status: 'SUCCESS', response: '' }) + '\\n')
+  process.exit(0)
+}
+process.stdout.write(JSON.stringify({
+  status: 'SUCCESS',
+  structured_output: { ok: true, recovered: true },
+  usage: { input_tokens: 500, output_tokens: 40 },
+}) + '\\n')
+`,
+      'utf8',
+    )
+    await chmod(flakyAgy, 0o755)
+
+    const resFlaky = await runAgyReadOnly({
+      agyBinary: flakyAgy,
+      checkoutDir: dir,
+      workDir: join(dir, 'work3'),
+      schemaPath,
+      outputJsonPath: outPath,
+      prompt: 'hello-prosecutor',
+      model: 'gemini-4-neon-medium',
+      reasoningEffort: 'medium',
+      timeoutMs: 30_000,
+      label: 'test-agy-flaky',
+    })
+    assert.deepEqual(resFlaky.rawJson, { ok: true, recovered: true })
   } finally {
     await rm(dir, { recursive: true, force: true })
   }
