@@ -127,3 +127,20 @@ npm test
      --pr <pr_number> \
      --chat-id <你的CI群_oc_xxx>
    ```
+
+## GitHub App 独立 Bot 身份（原生 Check Run 行内批注 + 确定性合并）
+
+配置 GitHub App 后（免费、支持私有仓、免公网 IP），`devil-ci` 将自动切换为独立 Bot 身份（`app/<your-app>`），解锁：
+- **原生 GitHub Check Runs + `Files changed` 行内代码批注**（P0/P1 红框 `failure`、P2 黄框 `warning`、P3 提示 `notice`）；
+- **确定性程序 Squash 合并**（严格核验 PR 非草稿、无冲突、全部 Check Run & Status 全绿、且用 `--match-head-commit` / `sha` 原子防竞态，绝不由 AI Agent 执行合并），支持飞书审批卡「⚡ 批准并通过后自动合并」与放行报告卡「✅ 一键 Squash 合并到主干」；
+- **多 GitHub 账号零串号**：按安装仓库自动换取 1 小时临时令牌，与本机个人 `gh auth switch` 彻底隔离。
+
+配置环境变量（写入本机 `.env.local`，严禁提交进仓库）：
+```bash
+DEVIL_CI_GITHUB_APP_ID=<你的_App_ID>
+DEVIL_CI_GITHUB_APP_PRIVATE_KEY_PATH=~/.devil-ci/github-app.pem
+```
+验证安装与令牌换取：
+```bash
+node dist/src/cli.js github-app-check --repo <owner>/<repo>
+```

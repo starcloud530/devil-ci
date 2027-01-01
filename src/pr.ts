@@ -5,6 +5,12 @@ import { promisify } from 'node:util'
 
 import { runDevilReview } from './engine.ts'
 import {
+  buildAnnotationsFromVerdict,
+  GitHubAppClient,
+  loadGitHubAppConfigFromEnv,
+  type DeterministicMergeResult,
+} from './github-app.ts'
+import {
   defaultStateDir,
   inspectLocalQuota,
   recordChannelRun,
@@ -51,6 +57,7 @@ export type RunPrReviewOptions = {
   mode?: DevilMode
   publishStatus?: boolean
   granularStatus?: boolean
+  autoMerge?: boolean
   statusContext?: string
   concurrency?: number
   timeoutMs?: number
@@ -67,13 +74,60 @@ export type RunPrReviewResult = {
   reportMarkdown: string
   reportPath: string
   commentUrl?: string
+  checkRunUrl?: string
   statusState?: 'success' | 'failure' | 'error'
+  mergeResult?: DeterministicMergeResult
+  authMode: 'github-app' | 'gh-cli'
 }
 
-async function runGh(args: string[], stdinText?: string): Promise<string> {
+const appClientsByStateDir = new Map<string, GitHubAppClient | null>()
+
+export function getGitHubAppClient(stateDir = defaultStateDir()): GitHubAppClient | null {
+  if (appClientsByStateDir.has(stateDir)) {
+    return appClientsByStateDir.get(stateDir) ?? null
+  }
+  const cfg = loadGitHubAppConfigFromEnv(process.env, stateDir)
+  const client = cfg ? new GitHubAppClient(cfg) : null
+  appClientsByStateDir.set(stateDir, client)
+  return client
+}
+
+async function resolveOwnerGhToken(repo: string): Promise<string | null> {
+  const owner = repo.split('/')[0]?.trim()
+  if (owner) {
+    try {
+      const { stdout } = await execFileAsync('gh', ['auth', 'token', '--user', owner], {
+        maxBuffer: 1024 * 1024,
+        timeout: 10_000,
+      })
+      const tok = stdout.trim()
+      if (tok) return tok
+    } catch {
+      // Owner may be an org rather than a personal login; fall through to active gh account.
+    }
+  }
+  try {
+    const { stdout } = await execFileAsync('gh', ['auth', 'token'], {
+      maxBuffer: 1024 * 1024,
+      timeout: 10_000,
+    })
+    return stdout.trim() || null
+  } catch {
+    return null
+  }
+}
+
+async function runGh(args: string[], stdinText?: string, repoForToken?: string): Promise<string> {
+  let env = process.env
+  if (repoForToken) {
+    const scopedToken = await resolveOwnerGhToken(repoForToken)
+    if (scopedToken) {
+      env = { ...process.env, GH_TOKEN: scopedToken }
+    }
+  }
   if (stdinText !== undefined) {
     return new Promise((resolvePromise, rejectPromise) => {
-      const child = execFile('gh', args, { maxBuffer: 20 * 1024 * 1024, timeout: 60_000 }, (err, stdout, stderr) => {
+      const child = execFile('gh', args, { env, maxBuffer: 20 * 1024 * 1024, timeout: 60_000 }, (err, stdout, stderr) => {
         if (err) {
           rejectPromise(new Error(`gh ${args.slice(0, 3).join(' ')} failed: ${stderr || err.message}`))
           return
@@ -83,7 +137,7 @@ async function runGh(args: string[], stdinText?: string): Promise<string> {
       child.stdin?.end(stdinText)
     })
   }
-  const { stdout } = await execFileAsync('gh', args, { maxBuffer: 20 * 1024 * 1024, timeout: 60_000 })
+  const { stdout } = await execFileAsync('gh', args, { env, maxBuffer: 20 * 1024 * 1024, timeout: 60_000 })
   return stdout
 }
 
@@ -96,12 +150,45 @@ async function runGit(args: string[], cwd?: string): Promise<string> {
   return stdout
 }
 
-export async function fetchPrMetadata(repo: string, prNumber: number): Promise<PrMetadata> {
+export async function fetchPrMetadata(
+  repo: string,
+  prNumber: number,
+  stateDir = defaultStateDir(),
+): Promise<PrMetadata> {
+  const appClient = getGitHubAppClient(stateDir)
+  if (appClient) {
+    const parsed = await appClient.repoRequest<{
+      number: number
+      title: string
+      body?: string | null
+      user?: { login?: string }
+      html_url: string
+      draft?: boolean
+      base: { ref: string; sha: string }
+      head: { ref: string; sha: string }
+      changed_files?: number
+    }>(repo, 'GET', `/repos/${repo}/pulls/${prNumber}`)
+    return {
+      repo,
+      number: parsed.number,
+      title: parsed.title,
+      body: parsed.body ?? '',
+      author: parsed.user?.login ?? 'unknown',
+      url: parsed.html_url,
+      isDraft: Boolean(parsed.draft),
+      baseRefName: parsed.base.ref,
+      headRefName: parsed.head.ref,
+      baseSha: parsed.base.sha,
+      headSha: parsed.head.sha,
+      changedFiles: typeof parsed.changed_files === 'number' ? parsed.changed_files : 0,
+    }
+  }
+
   const raw = await runGh([
     'pr', 'view', String(prNumber),
     '--repo', repo,
     '--json', 'number,title,body,author,url,isDraft,baseRefName,headRefName,baseRefOid,headRefOid,changedFiles',
-  ])
+  ], undefined, repo)
   const parsed = JSON.parse(raw) as {
     number: number
     title: string
@@ -131,7 +218,13 @@ export async function fetchPrMetadata(repo: string, prNumber: number): Promise<P
   }
 }
 
-async function ensureBareRepoCache(repo: string, baseSha: string, headSha: string, stateDir: string): Promise<string> {
+async function ensureBareRepoCache(
+  repo: string,
+  baseSha: string,
+  headSha: string,
+  stateDir: string,
+  appClient: GitHubAppClient | null,
+): Promise<string> {
   const [owner, name] = repo.split('/')
   if (!owner || !name) throw new Error(`非法仓库名（应为 owner/repo）: ${repo}`)
   const cachePath = join(stateDir, 'repos', owner, `${name}.git`)
@@ -154,17 +247,18 @@ async function ensureBareRepoCache(repo: string, baseSha: string, headSha: strin
       // Non-zero exit means not a promisor clone — good!
     }
   }
+  const token = appClient
+    ? await appClient.getInstallationToken(repo)
+    : await resolveOwnerGhToken(repo)
   if (!exists) {
     await mkdir(join(stateDir, 'repos', owner), { recursive: true, mode: 0o700 })
-    const token = (await runGh(['auth', 'token'])).trim()
     const cloneUrl = token
       ? `https://x-access-token:${token}@github.com/${repo}.git`
       : `https://github.com/${repo}.git`
     await runGit(['clone', '--bare', cloneUrl, cachePath])
-    // Remove embedded token from saved remote URL; subsequent fetches pass fresh gh token per call.
+    // Remove embedded token from saved remote URL; subsequent fetches pass fresh token per call.
     await runGit(['remote', 'set-url', 'origin', `https://github.com/${repo}.git`], cachePath)
   }
-  const token = (await runGh(['auth', 'token'])).trim()
   const fetchUrl = token
     ? `https://x-access-token:${token}@github.com/${repo}.git`
     : `https://github.com/${repo}.git`
@@ -175,12 +269,23 @@ async function ensureBareRepoCache(repo: string, baseSha: string, headSha: strin
 export async function fetchExistingDevilComment(
   repo: string,
   prNumber: number,
+  stateDir = defaultStateDir(),
 ): Promise<{ id: number; body: string; roundCount: number } | null> {
-  const raw = await runGh([
-    'api',
-    `repos/${repo}/issues/${prNumber}/comments?per_page=100`,
-  ])
-  const comments = JSON.parse(raw) as Array<{ id: number; body?: string }>
+  const appClient = getGitHubAppClient(stateDir)
+  let comments: Array<{ id: number; body?: string }>
+  if (appClient) {
+    comments = await appClient.repoRequest<Array<{ id: number; body?: string }>>(
+      repo,
+      'GET',
+      `/repos/${repo}/issues/${prNumber}/comments?per_page=100`,
+    )
+  } else {
+    const raw = await runGh([
+      'api',
+      `repos/${repo}/issues/${prNumber}/comments?per_page=100`,
+    ], undefined, repo)
+    comments = JSON.parse(raw) as Array<{ id: number; body?: string }>
+  }
   const devilComments = comments.filter(
     (c) => typeof c.body === 'string' && c.body.includes('<!-- devil-ci:state:v1'),
   )
@@ -196,11 +301,23 @@ export async function publishPrComment(
   repo: string,
   prNumber: number,
   body: string,
+  stateDir = defaultStateDir(),
 ): Promise<string> {
+  const appClient = getGitHubAppClient(stateDir)
+  if (appClient) {
+    const parsed = await appClient.repoRequest<{ html_url?: string }>(
+      repo,
+      'POST',
+      `/repos/${repo}/issues/${prNumber}/comments`,
+      { body },
+    )
+    return parsed.html_url ?? `https://github.com/${repo}/pull/${prNumber}`
+  }
   const payload = JSON.stringify({ body })
   const raw = await runGh(
     ['api', '--method', 'POST', `repos/${repo}/issues/${prNumber}/comments`, '--input', '-'],
     payload,
+    repo,
   )
   const parsed = JSON.parse(raw) as { html_url?: string }
   return parsed.html_url ?? `https://github.com/${repo}/pull/${prNumber}`
@@ -213,6 +330,7 @@ export async function publishCommitStatus(params: {
   description: string
   context?: string
   targetUrl?: string
+  stateDir?: string
 }): Promise<void> {
   const body: Record<string, string> = {
     state: params.state,
@@ -220,46 +338,112 @@ export async function publishCommitStatus(params: {
     description: params.description.slice(0, 140),
   }
   if (params.targetUrl) body.target_url = params.targetUrl
+  const appClient = getGitHubAppClient(params.stateDir ?? defaultStateDir())
+  if (appClient) {
+    await appClient.repoRequest(params.repo, 'POST', `/repos/${params.repo}/statuses/${params.sha}`, body)
+    return
+  }
   await runGh(
     ['api', '--method', 'POST', `repos/${params.repo}/statuses/${params.sha}`, '--input', '-'],
     JSON.stringify(body),
+    params.repo,
   )
 }
 
 export async function listPendingApprovalPrs(
   repo: string,
   statusContext = DEFAULT_GATE_CONTEXT,
+  stateDir = defaultStateDir(),
 ): Promise<PrMetadata[]> {
   const acceptedContexts = new Set([statusContext, DEFAULT_GATE_CONTEXT, 'devil-ci/review'])
-  const raw = await runGh([
-    'pr', 'list',
-    '--repo', repo,
-    '--state', 'open',
-    '--limit', '30',
-    '--json', 'number,title,body,author,url,isDraft,baseRefName,headRefName,baseRefOid,headRefOid,changedFiles',
-  ])
-  const prs = JSON.parse(raw) as Array<{
+  const appClient = getGitHubAppClient(stateDir)
+  let prs: Array<{
     number: number
     title: string
     body?: string | null
-    author?: { login?: string }
+    authorLogin: string
     url: string
-    isDraft?: boolean
+    isDraft: boolean
     baseRefName: string
     headRefName: string
-    baseRefOid: string
-    headRefOid: string
-    changedFiles?: number
+    baseSha: string
+    headSha: string
+    changedFiles: number
   }>
+
+  if (appClient) {
+    const rawPrs = await appClient.repoRequest<Array<{
+      number: number
+      title: string
+      body?: string | null
+      user?: { login?: string }
+      html_url: string
+      draft?: boolean
+      base: { ref: string; sha: string }
+      head: { ref: string; sha: string }
+    }>>(repo, 'GET', `/repos/${repo}/pulls?state=open&per_page=30`)
+    prs = rawPrs.map((p) => ({
+      number: p.number,
+      title: p.title,
+      body: p.body ?? '',
+      authorLogin: p.user?.login ?? 'unknown',
+      url: p.html_url,
+      isDraft: Boolean(p.draft),
+      baseRefName: p.base.ref,
+      headRefName: p.head.ref,
+      baseSha: p.base.sha,
+      headSha: p.head.sha,
+      changedFiles: 0,
+    }))
+  } else {
+    const raw = await runGh([
+      'pr', 'list',
+      '--repo', repo,
+      '--state', 'open',
+      '--limit', '30',
+      '--json', 'number,title,body,author,url,isDraft,baseRefName,headRefName,baseRefOid,headRefOid,changedFiles',
+    ], undefined, repo)
+    const parsed = JSON.parse(raw) as Array<{
+      number: number
+      title: string
+      body?: string | null
+      author?: { login?: string }
+      url: string
+      isDraft?: boolean
+      baseRefName: string
+      headRefName: string
+      baseRefOid: string
+      headRefOid: string
+      changedFiles?: number
+    }>
+    prs = parsed.map((p) => ({
+      number: p.number,
+      title: p.title,
+      body: p.body ?? '',
+      authorLogin: p.author?.login ?? 'unknown',
+      url: p.url,
+      isDraft: Boolean(p.isDraft),
+      baseRefName: p.baseRefName,
+      headRefName: p.headRefName,
+      baseSha: p.baseRefOid,
+      headSha: p.headRefOid,
+      changedFiles: typeof p.changedFiles === 'number' ? p.changedFiles : 0,
+    }))
+  }
 
   const pending: PrMetadata[] = []
   for (const pr of prs) {
     if (pr.isDraft) continue
     try {
-      const statusRaw = await runGh(['api', `repos/${repo}/commits/${pr.headRefOid}/status`])
-      const statusData = JSON.parse(statusRaw) as {
-        statuses?: Array<{ context?: string; state?: string }>
-      }
+      const statusData = appClient
+        ? await appClient.repoRequest<{ statuses?: Array<{ context?: string; state?: string }> }>(
+          repo,
+          'GET',
+          `/repos/${repo}/commits/${pr.headSha}/status`,
+        )
+        : JSON.parse(await runGh(['api', `repos/${repo}/commits/${pr.headSha}/status`], undefined, repo)) as {
+          statuses?: Array<{ context?: string; state?: string }>
+        }
       const match = (statusData.statuses ?? []).find((s) => typeof s.context === 'string' && acceptedContexts.has(s.context))
       if (match?.state === 'pending') {
         pending.push({
@@ -267,14 +451,14 @@ export async function listPendingApprovalPrs(
           number: pr.number,
           title: pr.title,
           body: pr.body ?? '',
-          author: pr.author?.login ?? 'unknown',
+          author: pr.authorLogin,
           url: pr.url,
           isDraft: false,
           baseRefName: pr.baseRefName,
           headRefName: pr.headRefName,
-          baseSha: pr.baseRefOid,
-          headSha: pr.headRefOid,
-          changedFiles: typeof pr.changedFiles === 'number' ? pr.changedFiles : 0,
+          baseSha: pr.baseSha,
+          headSha: pr.headSha,
+          changedFiles: pr.changedFiles,
         })
       }
     } catch {
@@ -284,15 +468,113 @@ export async function listPendingApprovalPrs(
   return pending
 }
 
+/**
+ * Deterministic fail-closed Squash Merge (never called by an AI agent — strictly invoked by host code).
+ * Uses GitHub App Merge API when configured (shows `mergedBy: app/<slug>`), or falls back to
+ * owner-scoped `gh pr merge --squash --delete-branch --match-head-commit <expectedHeadSha>`.
+ */
+export async function mergePrDeterministic(params: {
+  repo: string
+  prNumber: number
+  expectedHeadSha: string
+  deleteBranch?: boolean
+  stateDir?: string
+}): Promise<DeterministicMergeResult> {
+  const stateDir = params.stateDir ?? defaultStateDir()
+  const appClient = getGitHubAppClient(stateDir)
+  if (appClient) {
+    return appClient.deterministicSquashMergePr({
+      repo: params.repo,
+      prNumber: params.prNumber,
+      expectedHeadSha: params.expectedHeadSha,
+      deleteBranch: params.deleteBranch,
+    })
+  }
+
+  // Fallback: owner-scoped gh CLI with the exact same 4 deterministic checks + --match-head-commit CAS lock
+  const prRaw = await runGh(
+    ['api', `repos/${params.repo}/pulls/${params.prNumber}`],
+    undefined,
+    params.repo,
+  )
+  const pr = JSON.parse(prRaw) as {
+    state: string
+    draft: boolean
+    mergeable: boolean | null
+    head: { sha: string; ref: string }
+    base: { ref: string }
+  }
+  if (pr.state !== 'open') {
+    return { merged: false, message: `PR #${params.prNumber} 当前状态为 ${pr.state}，已跳过合并。`, actor: 'gh-cli' }
+  }
+  if (pr.draft) {
+    return { merged: false, message: `PR #${params.prNumber} 仍为 Draft，拒绝合并。`, actor: 'gh-cli' }
+  }
+  if (pr.head.sha !== params.expectedHeadSha) {
+    return {
+      merged: false,
+      message: `PR #${params.prNumber} 已有新提交（当前 ${pr.head.sha.slice(0, 7)} != 已审 ${params.expectedHeadSha.slice(0, 7)}），拒绝合入未经审阅的代码。`,
+      actor: 'gh-cli',
+    }
+  }
+  if (pr.mergeable === false) {
+    return { merged: false, message: `PR #${params.prNumber} 存在合并冲突，无法合并。`, actor: 'gh-cli' }
+  }
+
+  const [crRaw, stRaw] = await Promise.all([
+    runGh(['api', `repos/${params.repo}/commits/${params.expectedHeadSha}/check-runs?per_page=100`], undefined, params.repo),
+    runGh(['api', `repos/${params.repo}/commits/${params.expectedHeadSha}/status`], undefined, params.repo),
+  ])
+  const crData = JSON.parse(crRaw) as { check_runs?: Array<{ name: string; status: string; conclusion: string | null }> }
+  const badCr = (crData.check_runs ?? []).filter((c) => c.status !== 'completed' || (c.conclusion !== 'success' && c.conclusion !== 'skipped' && c.conclusion !== 'neutral'))
+  if (badCr.length > 0) {
+    return {
+      merged: false,
+      message: `仍有未通过或进行中的 Check Run：${badCr.slice(0, 5).map((c) => `${c.name}(${c.status}/${c.conclusion ?? 'none'})`).join(', ')}`,
+      actor: 'gh-cli',
+    }
+  }
+  const stData = JSON.parse(stRaw) as { statuses?: Array<{ context: string; state: string }> }
+  const badSt = (stData.statuses ?? []).filter((s) => s.state !== 'success')
+  if (badSt.length > 0) {
+    return {
+      merged: false,
+      message: `仍有未通过的 Commit Status：${badSt.slice(0, 5).map((s) => `${s.context}(${s.state})`).join(', ')}`,
+      actor: 'gh-cli',
+    }
+  }
+
+  const mergeArgs = [
+    'pr', 'merge', String(params.prNumber),
+    '--repo', params.repo,
+    '--squash',
+    '--match-head-commit', params.expectedHeadSha,
+  ]
+  if (params.deleteBranch !== false) mergeArgs.push('--delete-branch')
+  await runGh(mergeArgs, undefined, params.repo)
+
+  const postPrRaw = await runGh(['api', `repos/${params.repo}/pulls/${params.prNumber}`], undefined, params.repo)
+  const postPr = JSON.parse(postPrRaw) as { merge_commit_sha?: string | null }
+  return {
+    merged: true,
+    sha: postPr.merge_commit_sha ?? undefined,
+    message: `已由宿主程序通过 gh 原子 Squash 合并到 ${pr.base.ref}${postPr.merge_commit_sha ? `（commit ${postPr.merge_commit_sha.slice(0, 7)}）` : ''}`,
+    branchDeleted: params.deleteBranch !== false,
+    actor: 'gh-cli',
+  }
+}
+
 export async function runPrReview(options: RunPrReviewOptions): Promise<RunPrReviewResult> {
   const stateDir = options.stateDir ?? defaultStateDir()
   const ledgerPath = join(stateDir, 'quota-ledger.json')
+  const appClient = getGitHubAppClient(stateDir)
+  const authMode: 'github-app' | 'gh-cli' = appClient ? 'github-app' : 'gh-cli'
 
-  options.onProgress?.(`正在查询 ${options.repo}#${options.prNumber} 元数据与本机额度...`)
+  options.onProgress?.(`正在查询 ${options.repo}#${options.prNumber} 元数据与本机额度 (${authMode})...`)
   const [pr, quotaBefore, existingComment] = await Promise.all([
-    fetchPrMetadata(options.repo, options.prNumber),
+    fetchPrMetadata(options.repo, options.prNumber, stateDir),
     inspectLocalQuota({ ledgerPath }),
-    fetchExistingDevilComment(options.repo, options.prNumber).catch(() => null),
+    fetchExistingDevilComment(options.repo, options.prNumber, stateDir).catch(() => null),
   ])
 
   const resolution = resolveChannelConfig(options.channel, quotaBefore)
@@ -304,7 +586,7 @@ export async function runPrReview(options: RunPrReviewOptions): Promise<RunPrRev
   }
 
   options.onProgress?.(`正在拉取 ${pr.repo}#${pr.number} (${pr.baseSha.slice(0, 7)}..${pr.headSha.slice(0, 7)}) 到隔离缓存仓...`)
-  const bareRepoPath = await ensureBareRepoCache(pr.repo, pr.baseSha, pr.headSha, stateDir)
+  const bareRepoPath = await ensureBareRepoCache(pr.repo, pr.baseSha, pr.headSha, stateDir, appClient)
 
   const outputDir = join(stateDir, 'runs', `${pr.repo.replace('/', '_')}-pr-${pr.number}-${Date.now()}`)
   await mkdir(outputDir, { recursive: true, mode: 0o700 })
@@ -323,14 +605,41 @@ export async function runPrReview(options: RunPrReviewOptions): Promise<RunPrRev
 
   const gateContext = options.statusContext ?? DEFAULT_GATE_CONTEXT
   const publishGranular = options.publishStatus === true && options.granularStatus !== false
+  const checkRunIds = new Map<string, number>()
 
   const safeStatus = async (params: {
     context: string
     state: 'pending' | 'success' | 'failure' | 'error'
     description: string
     targetUrl?: string
+    checkStatus?: 'queued' | 'in_progress' | 'completed'
+    checkConclusion?: 'success' | 'failure' | 'neutral' | 'skipped' | 'action_required'
   }) => {
     if (!options.publishStatus) return
+    if (appClient) {
+      const status = params.checkStatus ?? (params.state === 'pending' ? 'in_progress' : 'completed')
+      const conclusion = status === 'completed'
+        ? (params.checkConclusion ?? (params.state === 'success' ? 'success' : params.state === 'failure' ? 'failure' : 'action_required'))
+        : undefined
+      try {
+        const res = await appClient.upsertCheckRun({
+          repo: pr.repo,
+          name: params.context,
+          headSha: pr.headSha,
+          checkRunId: checkRunIds.get(params.context),
+          status,
+          conclusion,
+          detailsUrl: params.targetUrl ?? pr.url,
+          title: params.description,
+          summary: params.description,
+        })
+        checkRunIds.set(params.context, res.id)
+      } catch {
+        // Fallback to commit status below
+      }
+      // Keep gateContext commit status synchronized so ci.yml devil-approval's pending dot closes cleanly
+      if (params.context !== gateContext && params.context !== activeJudgeContext) return
+    }
     await publishCommitStatus({
       repo: pr.repo,
       sha: pr.headSha,
@@ -338,6 +647,7 @@ export async function runPrReview(options: RunPrReviewOptions): Promise<RunPrRev
       state: params.state,
       description: params.description,
       targetUrl: params.targetUrl ?? pr.url,
+      stateDir,
     }).catch(() => {})
   }
 
@@ -350,6 +660,8 @@ export async function runPrReview(options: RunPrReviewOptions): Promise<RunPrRev
       await safeStatus({
         context: STAGE_STATUS_CONTEXTS.plan,
         state: 'success',
+        checkStatus: 'completed',
+        checkConclusion: 'success',
         description: `${ev.changedPaths} file(s) · ${ev.activeLanes.length} step(s)${pipelineNote}`,
       })
       for (const lane of ev.activeLanes) {
@@ -357,18 +669,21 @@ export async function runPrReview(options: RunPrReviewOptions): Promise<RunPrRev
         await safeStatus({
           context: stepStatusContext(name),
           state: 'pending',
+          checkStatus: 'queued',
           description: `Queued (${resolution.label})`,
         })
       }
       await safeStatus({
         context: activeJudgeContext,
         state: 'pending',
+        checkStatus: 'queued',
         description: `Waiting for ${ev.activeLanes.length} step(s)...`,
       })
       if (activeJudgeContext !== gateContext) {
         await safeStatus({
           context: gateContext,
           state: 'pending',
+          checkStatus: 'in_progress',
           description: `Running ${ev.activeLanes.length} step(s) via ${resolution.label}...`,
         })
       }
@@ -378,6 +693,7 @@ export async function runPrReview(options: RunPrReviewOptions): Promise<RunPrRev
       await safeStatus({
         context: stepStatusContext(ev.stepName),
         state: 'pending',
+        checkStatus: 'in_progress',
         description: `Running via ${resolution.label}...`,
       })
       return
@@ -387,6 +703,8 @@ export async function runPrReview(options: RunPrReviewOptions): Promise<RunPrRev
       await safeStatus({
         context: stepStatusContext(ev.stepName),
         state: ev.ok ? 'success' : 'error',
+        checkStatus: 'completed',
+        checkConclusion: ev.ok ? 'success' : 'failure',
         description: ev.ok
           ? `${ev.reviewed}/${ev.assigned} paths · ${ev.findings} finding(s) (${sec}s)`
           : `Failed: ${(ev.error ?? 'unknown error').slice(0, 100)}`,
@@ -398,6 +716,8 @@ export async function runPrReview(options: RunPrReviewOptions): Promise<RunPrRev
         await safeStatus({
           context: stepStatusContext(skipped.stepName),
           state: 'success',
+          checkStatus: 'completed',
+          checkConclusion: 'skipped',
           description: `Skipped (fail-fast stopped at ${ev.stageName})`,
         })
       }
@@ -407,6 +727,7 @@ export async function runPrReview(options: RunPrReviewOptions): Promise<RunPrRev
       await safeStatus({
         context: activeJudgeContext,
         state: 'pending',
+        checkStatus: 'in_progress',
         description: `Judge adjudicating ${ev.candidateCount} finding(s) via ${resolution.label}...`,
       })
     }
@@ -459,15 +780,17 @@ export async function runPrReview(options: RunPrReviewOptions): Promise<RunPrRev
   })
 
   let commentUrl: string | undefined
+  let checkRunUrl: string | undefined
   let statusState: 'success' | 'failure' | 'error' | undefined
   if (options.publishStatus) {
-    options.onProgress?.(`正在追加 GitHub PR 评论并回写 Check 状态...`)
+    options.onProgress?.(`正在追加 GitHub PR 评论并回写 Check 状态 (${authMode})...`)
     const roundNum = (existingComment?.roundCount ?? 0) + 1
     const headerNote = `> 第 **${roundNum}** 轮魔鬼审阅 · 提交 \`${pr.headSha.slice(0, 7)}\` · 引擎：**${resolution.label}**（本机人工审批触发）\n\n`
     commentUrl = await publishPrComment(
       pr.repo,
       pr.number,
       headerNote + reportMarkdown,
+      stateDir,
     )
     statusState = verdict.conclusion === 'pass'
       ? 'success'
@@ -479,13 +802,43 @@ export async function runPrReview(options: RunPrReviewOptions): Promise<RunPrRev
       : verdict.conclusion === 'blocked'
         ? `Devil CI blocked: ${verdict.blocking_findings.length} blocking finding(s)`
         : `Devil CI error (${verdict.errors.length} error(s))`
+
+    // When GitHub App is configured, publish native Check Run with inline PR Files Changed annotations!
+    if (appClient) {
+      try {
+        const annotations = buildAnnotationsFromVerdict(verdict)
+        const checkConclusion = verdict.conclusion === 'pass'
+          ? 'success'
+          : verdict.conclusion === 'blocked'
+            ? 'failure'
+            : 'action_required'
+        const cr = await appClient.upsertCheckRun({
+          repo: pr.repo,
+          name: activeJudgeContext,
+          headSha: pr.headSha,
+          checkRunId: checkRunIds.get(activeJudgeContext),
+          status: 'completed',
+          conclusion: checkConclusion,
+          detailsUrl: commentUrl,
+          title: desc,
+          summary: reportMarkdown,
+          annotations,
+        })
+        checkRunIds.set(activeJudgeContext, cr.id)
+        checkRunUrl = cr.htmlUrl
+      } catch {
+        // Non-fatal: fall through to commit status update below
+      }
+    }
+
     await publishCommitStatus({
       repo: pr.repo,
       sha: pr.headSha,
       state: statusState,
       description: desc,
       context: activeJudgeContext,
-      targetUrl: commentUrl,
+      targetUrl: checkRunUrl ?? commentUrl,
+      stateDir,
     })
     if (activeJudgeContext !== gateContext) {
       await publishCommitStatus({
@@ -494,8 +847,35 @@ export async function runPrReview(options: RunPrReviewOptions): Promise<RunPrRev
         state: statusState,
         description: desc,
         context: gateContext,
-        targetUrl: commentUrl,
+        targetUrl: checkRunUrl ?? commentUrl,
+        stateDir,
       })
+    }
+  }
+
+  let mergeResult: DeterministicMergeResult | undefined
+  if (
+    options.autoMerge === true
+    && verdict.conclusion === 'pass'
+    && verdict.errors.length === 0
+    && verdict.blocking_findings.length === 0
+    && verdict.unresolved_prior_ids.length === 0
+  ) {
+    options.onProgress?.(`审阅放行，宿主程序正在执行确定性全绿校验并原子合并 ${pr.repo}#${pr.number}...`)
+    try {
+      mergeResult = await mergePrDeterministic({
+        repo: pr.repo,
+        prNumber: pr.number,
+        expectedHeadSha: pr.headSha,
+        deleteBranch: true,
+        stateDir,
+      })
+    } catch (err: unknown) {
+      mergeResult = {
+        merged: false,
+        message: `自动合并异常：${err instanceof Error ? err.message : String(err)}`,
+        actor: authMode,
+      }
     }
   }
 
@@ -512,6 +892,9 @@ export async function runPrReview(options: RunPrReviewOptions): Promise<RunPrRev
     reportMarkdown,
     reportPath,
     commentUrl,
+    checkRunUrl,
     statusState,
+    mergeResult,
+    authMode,
   }
 }

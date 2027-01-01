@@ -10,12 +10,20 @@ import {
   buildApprovalCard,
   buildCompletedNoticeCard,
   buildErrorCard,
+  buildMergeResultCard,
   buildResultCard,
   buildRunningCard,
   buildSkippedCard,
   type ApprovalActionPayload,
+  type MergeActionPayload,
 } from './feishu-cards.ts'
-import { DEFAULT_GATE_CONTEXT, fetchPrMetadata, listPendingApprovalPrs, runPrReview } from './pr.ts'
+import {
+  DEFAULT_GATE_CONTEXT,
+  fetchPrMetadata,
+  listPendingApprovalPrs,
+  mergePrDeterministic,
+  runPrReview,
+} from './pr.ts'
 import {
   defaultStateDir,
   formatChannelShortLabel,
@@ -147,7 +155,7 @@ export async function sendApprovalCardForPr(params: {
   return { messageId, headSha: pr.headSha }
 }
 
-function parseApprovalPayload(rawActionValue: unknown): ApprovalActionPayload | null {
+function parseCardPayload(rawActionValue: unknown): ApprovalActionPayload | MergeActionPayload | null {
   let obj: unknown = rawActionValue
   if (typeof rawActionValue === 'string') {
     try {
@@ -158,8 +166,16 @@ function parseApprovalPayload(rawActionValue: unknown): ApprovalActionPayload | 
   }
   if (!obj || typeof obj !== 'object' || Array.isArray(obj)) return null
   const rec = obj as Record<string, unknown>
-  if (rec.kind !== 'devil_ci_approval') return null
   if (typeof rec.repo !== 'string' || typeof rec.pr !== 'number' || typeof rec.head_sha !== 'string') return null
+  if (rec.kind === 'devil_ci_merge') {
+    return {
+      kind: 'devil_ci_merge',
+      repo: rec.repo,
+      pr: rec.pr,
+      head_sha: rec.head_sha,
+    }
+  }
+  if (rec.kind !== 'devil_ci_approval') return null
   const validChoices = new Set(['auto', 'agy-gemini', 'agy-claude', 'codex-local', 'openai-api', 'skip'])
   if (typeof rec.choice !== 'string' || !validChoices.has(rec.choice)) return null
   return {
@@ -168,6 +184,7 @@ function parseApprovalPayload(rawActionValue: unknown): ApprovalActionPayload | 
     pr: rec.pr,
     head_sha: rec.head_sha,
     choice: rec.choice as ApprovalActionPayload['choice'],
+    auto_merge: rec.auto_merge === true,
   }
 }
 
@@ -221,7 +238,7 @@ export async function runFeishuBridge(options: FeishuBridgeOptions): Promise<voi
   }
 
   const handleCardEvent = async (event: Record<string, unknown>) => {
-    const payload = parseApprovalPayload(event.action_value)
+    const payload = parseCardPayload(event.action_value)
     if (!payload) return
 
     const operatorId = typeof event.operator_id === 'string' ? event.operator_id : ''
@@ -242,6 +259,39 @@ export async function runFeishuBridge(options: FeishuBridgeOptions): Promise<voi
     inFlight.add(key)
 
     try {
+      if (payload.kind === 'devil_ci_merge') {
+        log(`收到一键合并指令: ${key} (operator=${operatorId})`)
+        let mergeRes
+        try {
+          mergeRes = await mergePrDeterministic({
+            repo: payload.repo,
+            prNumber: payload.pr,
+            expectedHeadSha: payload.head_sha,
+            deleteBranch: true,
+            stateDir,
+          })
+        } catch (err: unknown) {
+          mergeRes = {
+            merged: false,
+            message: err instanceof Error ? err.message : String(err),
+            actor: 'gh-cli' as const,
+          }
+        }
+        await sendFeishuCard({
+          target: replyTarget,
+          card: buildMergeResultCard({
+            repo: payload.repo,
+            prNumber: payload.pr,
+            headSha: payload.head_sha,
+            result: mergeRes,
+          }),
+          larkBinary,
+          larkProfile: options.larkProfile,
+        }).catch((e) => log(`发送合并结果卡片失败: ${e instanceof Error ? e.message : String(e)}`))
+        log(`一键合并结果 (${key}): merged=${mergeRes.merged} actor=${mergeRes.actor} msg=${mergeRes.message}`)
+        return
+      }
+
       if (payload.choice === 'skip') {
         if (token) {
           await updateFeishuCardByToken({
@@ -279,7 +329,7 @@ export async function runFeishuBridge(options: FeishuBridgeOptions): Promise<voi
         }).catch((e) => log(`更新执行中卡片失败: ${e instanceof Error ? e.message : String(e)}`))
       }
 
-      log(`审批通过: ${key} choice=${payload.choice} -> ${resolvedPreview.label} (operator=${operatorId})`)
+      log(`审批通过: ${key} choice=${payload.choice} auto_merge=${Boolean(payload.auto_merge)} -> ${resolvedPreview.label} (operator=${operatorId})`)
       try {
         const result = await runPrReview({
           repo: payload.repo,
@@ -287,6 +337,7 @@ export async function runFeishuBridge(options: FeishuBridgeOptions): Promise<voi
           channel: payload.choice,
           mode: options.mode ?? 'nightmare',
           publishStatus: true,
+          autoMerge: payload.auto_merge === true,
           statusContext,
           stateDir,
           onProgress: (m) => log(`[${key}] ${m}`),
@@ -298,12 +349,16 @@ export async function runFeishuBridge(options: FeishuBridgeOptions): Promise<voi
           verdict: result.verdict,
           quotaAfter: result.quotaAfter,
           commentUrl: result.commentUrl,
+          checkRunUrl: result.checkRunUrl,
+          mergeResult: result.mergeResult,
         })
-        const statusText = result.verdict.conclusion === 'pass'
-          ? '审阅放行'
-          : result.verdict.conclusion === 'blocked'
-            ? `阻断 ${result.verdict.blocking_findings.length} 项`
-            : '执行异常'
+        const statusText = result.mergeResult?.merged
+          ? '已自动合并'
+          : result.verdict.conclusion === 'pass'
+            ? '审阅放行'
+            : result.verdict.conclusion === 'blocked'
+              ? `阻断 ${result.verdict.blocking_findings.length} 项`
+              : '执行异常'
         const template = result.verdict.conclusion === 'pass'
           ? 'green'
           : result.verdict.conclusion === 'blocked'
