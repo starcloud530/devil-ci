@@ -13,6 +13,7 @@ import {
   buildSkippedCard,
 } from '../src/feishu-cards.ts'
 import {
+  chooseBestFreeChannel,
   chooseRecommendedChannel,
   parseAgyUsageJson,
   parseCodexRolloutRateLimits,
@@ -75,7 +76,8 @@ test('parseAgyUsageJson and chooseRecommendedChannel pick highest remaining quot
   })
   assert.equal(rec2.channel, 'codex-local')
 
-  // When Antigravity is 0% and Codex was recently rate-limited, falls back to OpenAI API.
+  // When Antigravity is 0% and Codex was recently rate-limited, falls back to OpenAI API for `auto`,
+  // but `chooseBestFreeChannel` MUST return null (never silently spend paid OpenAI API).
   const zeroGroup = { name: 'Zero', fiveHourPct: 0, weeklyPct: 0, minPct: 0 }
   const rec3 = chooseRecommendedChannel({
     agyGemini: zeroGroup,
@@ -85,6 +87,14 @@ test('parseAgyUsageJson and chooseRecommendedChannel pick highest remaining quot
     openaiApiConfigured: true,
   })
   assert.equal(rec3.channel, 'openai-api')
+
+  const freeDepleted = chooseBestFreeChannel({
+    agyGemini: zeroGroup,
+    agyClaude: zeroGroup,
+    codexReady: true,
+    codexRateLimitedRecently: true,
+  })
+  assert.equal(freeDepleted.channel, null)
 })
 
 test('estimateCostUsd supports GPT-6, DeepSeek V4 Flash, and Kimi K3.2 Flash', () => {
@@ -119,7 +129,21 @@ test('Feishu Card 2.0 builders produce valid schema 2.0 cards with callback beha
     openaiMonthlyEstimatedUsd: 1.37,
     recommended: 'agy-claude',
     recommendedReason: '反重力 Claude/GPT 剩余 100%（最充裕）',
+    recommendedFree: 'agy-claude',
+    recommendedFreeReason: '反重力 Claude/GPT 剩余 100%（最充裕）',
   }
+
+  // auto-free picks the best free channel and rejects when no free channel is available
+  assert.equal(resolveChannelConfig('auto-free', snapshot).channel, 'agy-claude')
+  assert.throws(
+    () => resolveChannelConfig('auto-free', {
+      ...snapshot,
+      recommended: 'openai-api',
+      recommendedFree: null,
+      recommendedFreeReason: '本机免费套餐均已见底',
+    }),
+    /no_free_channel_available/,
+  )
   const pr = {
     repo: 'example/demo-repo',
     number: 171,

@@ -10,6 +10,7 @@ import {
   loadGitHubAppConfigFromEnv,
   type DeterministicMergeResult,
 } from './github-app.ts'
+import { loadBaseLockedPipeline, parsePipelineYaml } from './pipeline.ts'
 import {
   defaultStateDir,
   inspectLocalQuota,
@@ -20,7 +21,13 @@ import {
   type ReviewChannelId,
 } from './quota.ts'
 import { extractPriorFindingsFromComment } from './render.ts'
-import type { DevilMode, DevilStageEvent, DevilVerdict, PrBackground, PriorFinding } from './types.ts'
+import type { DevilMode, DevilStageEvent, DevilVerdict, MergeMethod, PipelineMergePolicy, PrBackground, PriorFinding } from './types.ts'
+
+export const DEFAULT_MERGE_POLICY: PipelineMergePolicy = {
+  auto: false,
+  method: 'squash',
+  deleteBranch: true,
+}
 
 export const DEFAULT_GATE_CONTEXT = 'devil-ci / 6. Judge & Gate'
 
@@ -58,11 +65,19 @@ export type RunPrReviewOptions = {
   publishStatus?: boolean
   granularStatus?: boolean
   autoMerge?: boolean
+  ignoreSelfCheck?: string
+  triggerLabel?: string
   statusContext?: string
   concurrency?: number
   timeoutMs?: number
   stateDir?: string
   onProgress?: (message: string) => void
+  onStarted?: (info: {
+    pr: PrMetadata
+    resolution: ChannelResolution
+    quotaBefore: QuotaSnapshot
+    mergePolicy: PipelineMergePolicy
+  }) => void | Promise<void>
 }
 
 export type RunPrReviewResult = {
@@ -76,6 +91,7 @@ export type RunPrReviewResult = {
   commentUrl?: string
   checkRunUrl?: string
   statusState?: 'success' | 'failure' | 'error'
+  mergePolicy: PipelineMergePolicy
   mergeResult?: DeterministicMergeResult
   authMode: 'github-app' | 'gh-cli'
 }
@@ -468,29 +484,65 @@ export async function listPendingApprovalPrs(
   return pending
 }
 
+export async function fetchBaseLockedMergePolicy(
+  repo: string,
+  baseSha: string,
+  stateDir = defaultStateDir(),
+  pipelinePath = '.devilci/pipeline.yaml',
+): Promise<PipelineMergePolicy> {
+  try {
+    const appClient = getGitHubAppClient(stateDir)
+    const encodedPath = pipelinePath.split('/').map((seg) => encodeURIComponent(seg)).join('/')
+    const data = appClient
+      ? await appClient.repoRequest<{ content?: string; encoding?: string }>(
+        repo,
+        'GET',
+        `/repos/${repo}/contents/${encodedPath}?ref=${encodeURIComponent(baseSha)}`,
+      )
+      : JSON.parse(await runGh([
+        'api',
+        `repos/${repo}/contents/${encodedPath}?ref=${encodeURIComponent(baseSha)}`,
+      ], undefined, repo)) as { content?: string; encoding?: string }
+    if (!data.content) return { ...DEFAULT_MERGE_POLICY }
+    const yamlText = data.encoding === 'base64'
+      ? Buffer.from(data.content.replace(/\s+/g, ''), 'base64').toString('utf8')
+      : data.content
+    const parsed = parsePipelineYaml(yamlText, pipelinePath)
+    return parsed.merge ? { ...parsed.merge } : { ...DEFAULT_MERGE_POLICY }
+  } catch {
+    return { ...DEFAULT_MERGE_POLICY }
+  }
+}
+
 /**
- * Deterministic fail-closed Squash Merge (never called by an AI agent — strictly invoked by host code).
+ * Deterministic fail-closed PR merge (never called by an AI agent — strictly invoked by host code).
  * Uses GitHub App Merge API when configured (shows `mergedBy: app/<slug>`), or falls back to
- * owner-scoped `gh pr merge --squash --delete-branch --match-head-commit <expectedHeadSha>`.
+ * owner-scoped `gh pr merge --squash|--merge|--rebase --delete-branch --match-head-commit <expectedHeadSha>`.
  */
 export async function mergePrDeterministic(params: {
   repo: string
   prNumber: number
   expectedHeadSha: string
+  method?: MergeMethod
   deleteBranch?: boolean
+  ignoreInProgressCheckNames?: string[]
   stateDir?: string
 }): Promise<DeterministicMergeResult> {
   const stateDir = params.stateDir ?? defaultStateDir()
+  const mergeMethod: MergeMethod = params.method ?? 'squash'
   const appClient = getGitHubAppClient(stateDir)
   if (appClient) {
-    return appClient.deterministicSquashMergePr({
+    return appClient.deterministicMergePr({
       repo: params.repo,
       prNumber: params.prNumber,
       expectedHeadSha: params.expectedHeadSha,
+      method: mergeMethod,
       deleteBranch: params.deleteBranch,
+      ignoreInProgressCheckNames: params.ignoreInProgressCheckNames,
     })
   }
 
+  const ignoreNames = new Set((params.ignoreInProgressCheckNames ?? []).map((n) => n.trim()).filter(Boolean))
   // Fallback: owner-scoped gh CLI with the exact same 4 deterministic checks + --match-head-commit CAS lock
   const prRaw = await runGh(
     ['api', `repos/${params.repo}/pulls/${params.prNumber}`],
@@ -525,8 +577,16 @@ export async function mergePrDeterministic(params: {
     runGh(['api', `repos/${params.repo}/commits/${params.expectedHeadSha}/check-runs?per_page=100`], undefined, params.repo),
     runGh(['api', `repos/${params.repo}/commits/${params.expectedHeadSha}/status`], undefined, params.repo),
   ])
-  const crData = JSON.parse(crRaw) as { check_runs?: Array<{ name: string; status: string; conclusion: string | null }> }
-  const badCr = (crData.check_runs ?? []).filter((c) => c.status !== 'completed' || (c.conclusion !== 'success' && c.conclusion !== 'skipped' && c.conclusion !== 'neutral'))
+  const crData = JSON.parse(crRaw) as { check_runs?: Array<{ name: string; status: string; conclusion: string | null; app?: { slug?: string } }> }
+  const badCr = (crData.check_runs ?? []).filter((c) => {
+    if (c.status !== 'completed') {
+      const isSelfActionsJob = ignoreNames.has(c.name)
+        && (c.app?.slug === undefined || c.app.slug === 'github-actions')
+      if (isSelfActionsJob) return false
+      return true
+    }
+    return c.conclusion !== 'success' && c.conclusion !== 'skipped' && c.conclusion !== 'neutral'
+  })
   if (badCr.length > 0) {
     return {
       merged: false,
@@ -544,10 +604,11 @@ export async function mergePrDeterministic(params: {
     }
   }
 
+  const mergeMethodFlag = mergeMethod === 'merge' ? '--merge' : mergeMethod === 'rebase' ? '--rebase' : '--squash'
   const mergeArgs = [
     'pr', 'merge', String(params.prNumber),
     '--repo', params.repo,
-    '--squash',
+    mergeMethodFlag,
     '--match-head-commit', params.expectedHeadSha,
   ]
   if (params.deleteBranch !== false) mergeArgs.push('--delete-branch')
@@ -555,10 +616,11 @@ export async function mergePrDeterministic(params: {
 
   const postPrRaw = await runGh(['api', `repos/${params.repo}/pulls/${params.prNumber}`], undefined, params.repo)
   const postPr = JSON.parse(postPrRaw) as { merge_commit_sha?: string | null }
+  const methodLabel = mergeMethod === 'squash' ? 'Squash' : mergeMethod === 'rebase' ? 'Rebase' : 'Merge'
   return {
     merged: true,
     sha: postPr.merge_commit_sha ?? undefined,
-    message: `已由宿主程序通过 gh 原子 Squash 合并到 ${pr.base.ref}${postPr.merge_commit_sha ? `（commit ${postPr.merge_commit_sha.slice(0, 7)}）` : ''}`,
+    message: `已由宿主程序通过 gh 原子 ${methodLabel} 合并到 ${pr.base.ref}${postPr.merge_commit_sha ? `（commit ${postPr.merge_commit_sha.slice(0, 7)}）` : ''}`,
     branchDeleted: params.deleteBranch !== false,
     actor: 'gh-cli',
   }
@@ -587,6 +649,16 @@ export async function runPrReview(options: RunPrReviewOptions): Promise<RunPrRev
 
   options.onProgress?.(`正在拉取 ${pr.repo}#${pr.number} (${pr.baseSha.slice(0, 7)}..${pr.headSha.slice(0, 7)}) 到隔离缓存仓...`)
   const bareRepoPath = await ensureBareRepoCache(pr.repo, pr.baseSha, pr.headSha, stateDir, appClient)
+
+  const baseLocked = await loadBaseLockedPipeline({
+    repoPath: bareRepoPath,
+    baseSha: pr.baseSha,
+  }).catch(() => ({ pipeline: null, rawYaml: null, stepRulesText: new Map<string, string>() }))
+  const mergePolicy: PipelineMergePolicy = baseLocked.pipeline?.merge
+    ? { ...baseLocked.pipeline.merge }
+    : { ...DEFAULT_MERGE_POLICY }
+
+  await options.onStarted?.({ pr, resolution, quotaBefore, mergePolicy })
 
   const outputDir = join(stateDir, 'runs', `${pr.repo.replace('/', '_')}-pr-${pr.number}-${Date.now()}`)
   await mkdir(outputDir, { recursive: true, mode: 0o700 })
@@ -785,7 +857,8 @@ export async function runPrReview(options: RunPrReviewOptions): Promise<RunPrRev
   if (options.publishStatus) {
     options.onProgress?.(`正在追加 GitHub PR 评论并回写 Check 状态 (${authMode})...`)
     const roundNum = (existingComment?.roundCount ?? 0) + 1
-    const headerNote = `> 第 **${roundNum}** 轮魔鬼审阅 · 提交 \`${pr.headSha.slice(0, 7)}\` · 引擎：**${resolution.label}**（本机人工审批触发）\n\n`
+    const triggerText = options.triggerLabel ?? '本机审阅触发'
+    const headerNote = `> 第 **${roundNum}** 轮魔鬼审阅 · 提交 \`${pr.headSha.slice(0, 7)}\` · 引擎：**${resolution.label}**（${triggerText}）\n\n`
     commentUrl = await publishPrComment(
       pr.repo,
       pr.number,
@@ -854,20 +927,24 @@ export async function runPrReview(options: RunPrReviewOptions): Promise<RunPrRev
   }
 
   let mergeResult: DeterministicMergeResult | undefined
+  const shouldAutoMerge = options.autoMerge === true || mergePolicy.auto === true
+  const ignoreSelfCheckName = options.ignoreSelfCheck?.trim() || process.env.DEVIL_CI_SELF_CHECK_NAME?.trim() || undefined
   if (
-    options.autoMerge === true
+    shouldAutoMerge
     && verdict.conclusion === 'pass'
     && verdict.errors.length === 0
     && verdict.blocking_findings.length === 0
     && verdict.unresolved_prior_ids.length === 0
   ) {
-    options.onProgress?.(`审阅放行，宿主程序正在执行确定性全绿校验并原子合并 ${pr.repo}#${pr.number}...`)
+    options.onProgress?.(`审阅放行，宿主程序正在执行确定性全绿校验并原子 ${mergePolicy.method} 合并 ${pr.repo}#${pr.number}...`)
     try {
       mergeResult = await mergePrDeterministic({
         repo: pr.repo,
         prNumber: pr.number,
         expectedHeadSha: pr.headSha,
-        deleteBranch: true,
+        method: mergePolicy.method,
+        deleteBranch: mergePolicy.deleteBranch,
+        ignoreInProgressCheckNames: ignoreSelfCheckName ? [ignoreSelfCheckName] : undefined,
         stateDir,
       })
     } catch (err: unknown) {
@@ -894,6 +971,7 @@ export async function runPrReview(options: RunPrReviewOptions): Promise<RunPrRev
     commentUrl,
     checkRunUrl,
     statusState,
+    mergePolicy,
     mergeResult,
     authMode,
   }

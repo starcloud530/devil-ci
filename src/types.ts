@@ -24,11 +24,20 @@ export type PipelineStage = {
   steps: PipelineStep[]
 }
 
+export type MergeMethod = 'squash' | 'merge' | 'rebase'
+
+export type PipelineMergePolicy = {
+  auto: boolean
+  method: MergeMethod
+  deleteBranch: boolean
+}
+
 export type PipelineDefinition = {
   version: 1
   sourcePath: string
   mode?: DevilMode
   judgeName: string
+  merge?: PipelineMergePolicy
   stages: PipelineStage[]
 }
 

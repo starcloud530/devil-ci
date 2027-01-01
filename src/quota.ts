@@ -6,7 +6,9 @@ import { promisify } from 'node:util'
 
 const execFileAsync = promisify(execFile)
 
-export type ReviewChannelId = 'auto' | 'agy-gemini' | 'agy-claude' | 'codex-local' | 'openai-api'
+export type ReviewChannelId = 'auto' | 'auto-free' | 'agy-gemini' | 'agy-claude' | 'codex-local' | 'openai-api'
+export type ConcreteChannelId = Exclude<ReviewChannelId, 'auto' | 'auto-free'>
+export type FreeChannelId = Exclude<ConcreteChannelId, 'openai-api'>
 
 export type AgyBucketQuota = {
   id: string
@@ -68,12 +70,14 @@ export type QuotaSnapshot = {
   openaiApiConfigured: boolean
   openaiMonthlyBudgetUsd: number
   openaiMonthlyEstimatedUsd: number
-  recommended: Exclude<ReviewChannelId, 'auto'>
+  recommended: ConcreteChannelId
   recommendedReason: string
+  recommendedFree: FreeChannelId | null
+  recommendedFreeReason: string
 }
 
 export type ChannelResolution = {
-  channel: Exclude<ReviewChannelId, 'auto'>
+  channel: ConcreteChannelId
   label: string
   backend: 'agy' | 'codex' | 'openai-agent'
   prosecutorModel?: string
@@ -117,7 +121,7 @@ export async function readQuotaLedger(ledgerPath = defaultLedgerPath()): Promise
 }
 
 export async function recordChannelRun(params: {
-  channel: Exclude<ReviewChannelId, 'auto'>
+  channel: ConcreteChannelId
   estimatedCostUsd?: number | null
   rateLimited?: boolean
   ledgerPath?: string
@@ -382,21 +386,20 @@ export async function readLocalCodexQuota(codexHome: string, now = new Date()): 
   return null
 }
 
-export function chooseRecommendedChannel(input: {
+export function chooseBestFreeChannel(input: {
   agyGemini: AgyGroupQuota | null
   agyClaude: AgyGroupQuota | null
   codexReady: boolean
   codexRemainingPct?: number | null
   codexRateLimitedRecently: boolean
-  openaiApiConfigured: boolean
-}): { channel: Exclude<ReviewChannelId, 'auto'>; reason: string } {
+}): { channel: FreeChannelId | null; reason: string } {
   const claudeMin = input.agyClaude?.minPct ?? -1
   const geminiMin = input.agyGemini?.minPct ?? -1
   const codexMin = input.codexReady && !input.codexRateLimitedRecently
     ? (typeof input.codexRemainingPct === 'number' ? input.codexRemainingPct : -1)
     : -1
 
-  const candidates: Array<{ channel: Exclude<ReviewChannelId, 'auto'>; pct: number; label: string }> = [
+  const candidates: Array<{ channel: FreeChannelId; pct: number; label: string }> = [
     { channel: 'agy-claude', pct: claudeMin, label: '反重力 Claude' },
     { channel: 'agy-gemini', pct: geminiMin, label: '反重力 Gemini' },
     { channel: 'codex-local', pct: codexMin, label: '本机 Codex' },
@@ -418,15 +421,29 @@ export function chooseRecommendedChannel(input: {
     }
   }
   if (claudeMin > 0 || geminiMin > 0 || codexMin > 0) {
-    const best = [
-      { channel: 'agy-claude' as const, pct: claudeMin, label: '反重力 Claude' },
-      { channel: 'agy-gemini' as const, pct: geminiMin, label: '反重力 Gemini' },
-      { channel: 'codex-local' as const, pct: codexMin, label: '本机 Codex' },
-    ].sort((a, b) => b.pct - a.pct)[0]!
+    const best = candidates.sort((a, b) => b.pct - a.pct)[0]!
     return {
       channel: best.channel,
       reason: `${best.label} 仍有剩余额度 (${best.pct}%)`,
     }
+  }
+  return {
+    channel: null,
+    reason: '本机免费套餐（反重力 Gemini / Claude / 本机 Codex）额度均已见底或不可用',
+  }
+}
+
+export function chooseRecommendedChannel(input: {
+  agyGemini: AgyGroupQuota | null
+  agyClaude: AgyGroupQuota | null
+  codexReady: boolean
+  codexRemainingPct?: number | null
+  codexRateLimitedRecently: boolean
+  openaiApiConfigured: boolean
+}): { channel: ConcreteChannelId; reason: string } {
+  const free = chooseBestFreeChannel(input)
+  if (free.channel) {
+    return { channel: free.channel, reason: free.reason }
   }
   if (input.openaiApiConfigured) {
     return {
@@ -479,6 +496,13 @@ export async function inspectLocalQuota(options?: {
   const openaiApiConfigured = Boolean(process.env.OPENAI_API_KEY?.trim())
   const codexReady = Boolean(codexBinary && codexLoggedIn)
 
+  const recFree = chooseBestFreeChannel({
+    agyGemini,
+    agyClaude,
+    codexReady,
+    codexRemainingPct: codexQuota?.minRemainingPct ?? null,
+    codexRateLimitedRecently,
+  })
   const rec = chooseRecommendedChannel({
     agyGemini,
     agyClaude,
@@ -505,6 +529,8 @@ export async function inspectLocalQuota(options?: {
     openaiMonthlyEstimatedUsd: monthUsd,
     recommended: rec.channel,
     recommendedReason: rec.reason,
+    recommendedFree: recFree.channel,
+    recommendedFreeReason: recFree.reason,
   }
 }
 
@@ -512,7 +538,17 @@ export function resolveChannelConfig(
   requested: ReviewChannelId,
   snapshot: QuotaSnapshot,
 ): ChannelResolution {
-  const channel: Exclude<ReviewChannelId, 'auto'> = requested === 'auto' ? snapshot.recommended : requested
+  let channel: ConcreteChannelId
+  if (requested === 'auto-free') {
+    if (!snapshot.recommendedFree) {
+      throw new Error(`no_free_channel_available: ${snapshot.recommendedFreeReason}（auto-free 模式禁止自动消耗 OpenAI 付费 API）`)
+    }
+    channel = snapshot.recommendedFree
+  } else if (requested === 'auto') {
+    channel = snapshot.recommended
+  } else {
+    channel = requested
+  }
 
   if (channel === 'agy-gemini') {
     return {
@@ -562,7 +598,7 @@ export function resolveChannelConfig(
   }
 }
 
-export function formatChannelShortLabel(channel: Exclude<ReviewChannelId, 'auto'>): string {
+export function formatChannelShortLabel(channel: ConcreteChannelId): string {
   switch (channel) {
     case 'agy-gemini': return '反重力 Gemini'
     case 'agy-claude': return '反重力 Claude/GPT'

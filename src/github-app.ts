@@ -4,7 +4,7 @@ import { homedir } from 'node:os'
 import { join, resolve } from 'node:path'
 
 import { redactSecrets } from './codex.ts'
-import type { DevilVerdict, ResolvedFindingDecision } from './types.ts'
+import type { DevilVerdict, MergeMethod, ResolvedFindingDecision } from './types.ts'
 
 export type GitHubAppConfig = {
   appId: string
@@ -318,16 +318,24 @@ export class GitHubAppClient {
   }
 
   /**
-   * Deterministic, fail-closed Squash Merge via GitHub App (`app/<slug>`).
+   * Deterministic, fail-closed PR merge via GitHub App (`app/<slug>`).
    * Verifies PR open/non-draft/mergeable, head SHA match, zero failing/pending checks or statuses,
    * and uses GitHub's atomic `sha` CAS lock on `PUT /pulls/{n}/merge` to prevent TOCTOU races.
+   *
+   * When invoked from inside a GitHub Actions job (e.g. a self-hosted `devil` job in the same workflow),
+   * `ignoreInProgressCheckNames` allows skipping ONLY that exact in-progress/queued check run name
+   * (never a completed failure/cancelled check, and never any other check).
    */
-  async deterministicSquashMergePr(params: {
+  async deterministicMergePr(params: {
     repo: string
     prNumber: number
     expectedHeadSha: string
+    method?: MergeMethod
     deleteBranch?: boolean
+    ignoreInProgressCheckNames?: string[]
   }): Promise<DeterministicMergeResult> {
+    const mergeMethod: MergeMethod = params.method ?? 'squash'
+    const ignoreNames = new Set((params.ignoreInProgressCheckNames ?? []).map((n) => n.trim()).filter(Boolean))
     const pr = await this.repoRequest<{
       state: string
       draft: boolean
@@ -357,11 +365,16 @@ export class GitHubAppClient {
 
     // Verify ALL check runs on expectedHeadSha are completed and green (success / skipped / neutral)
     const checkRunsRes = await this.repoRequest<{
-      check_runs: Array<{ name: string; status: string; conclusion: string | null }>
+      check_runs: Array<{ name: string; status: string; conclusion: string | null; app?: { slug?: string } }>
     }>(params.repo, 'GET', `/repos/${params.repo}/commits/${params.expectedHeadSha}/check-runs?per_page=100`)
 
     const badCheckRuns = (checkRunsRes.check_runs ?? []).filter((cr) => {
-      if (cr.status !== 'completed') return true
+      if (cr.status !== 'completed') {
+        const isSelfActionsJob = ignoreNames.has(cr.name)
+          && (cr.app?.slug === undefined || cr.app.slug === 'github-actions')
+        if (isSelfActionsJob) return false
+        return true
+      }
       return cr.conclusion !== 'success' && cr.conclusion !== 'skipped' && cr.conclusion !== 'neutral'
     })
     if (badCheckRuns.length > 0) {
@@ -382,15 +395,18 @@ export class GitHubAppClient {
     }
 
     // Atomic CAS merge locked to expectedHeadSha
+    const mergeBody: Record<string, string> = {
+      sha: params.expectedHeadSha,
+      merge_method: mergeMethod,
+    }
+    if (mergeMethod === 'squash' || mergeMethod === 'merge') {
+      mergeBody.commit_title = `${pr.title} (#${params.prNumber})`
+    }
     const mergeRes = await this.repoRequest<{ merged: boolean; sha?: string; message?: string }>(
       params.repo,
       'PUT',
       `/repos/${params.repo}/pulls/${params.prNumber}/merge`,
-      {
-        sha: params.expectedHeadSha,
-        merge_method: 'squash',
-        commit_title: `${pr.title} (#${params.prNumber})`,
-      },
+      mergeBody,
     )
 
     if (!mergeRes.merged) {
@@ -413,12 +429,23 @@ export class GitHubAppClient {
       }
     }
 
+    const methodLabel = mergeMethod === 'squash' ? 'Squash' : mergeMethod === 'rebase' ? 'Rebase' : 'Merge'
     return {
       merged: true,
       sha: mergeRes.sha,
-      message: `已由 GitHub App 原子 Squash 合并到 ${pr.base.ref}（commit ${mergeRes.sha?.slice(0, 7) ?? 'unknown'}）`,
+      message: `已由 GitHub App 原子 ${methodLabel} 合并到 ${pr.base.ref}（commit ${mergeRes.sha?.slice(0, 7) ?? 'unknown'}）`,
       branchDeleted,
       actor: 'github-app',
     }
+  }
+
+  async deterministicSquashMergePr(params: {
+    repo: string
+    prNumber: number
+    expectedHeadSha: string
+    deleteBranch?: boolean
+    ignoreInProgressCheckNames?: string[]
+  }): Promise<DeterministicMergeResult> {
+    return this.deterministicMergePr({ ...params, method: 'squash' })
   }
 }

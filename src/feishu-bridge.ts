@@ -19,6 +19,7 @@ import {
 } from './feishu-cards.ts'
 import {
   DEFAULT_GATE_CONTEXT,
+  fetchBaseLockedMergePolicy,
   fetchPrMetadata,
   listPendingApprovalPrs,
   mergePrDeterministic,
@@ -48,6 +49,7 @@ export type FeishuBridgeOptions = {
   pollIntervalSec?: number
   statusContext?: string
   mode?: DevilMode
+  autoDispatch?: boolean
   stateDir?: string
 }
 
@@ -142,10 +144,11 @@ export async function sendApprovalCardForPr(params: {
 }): Promise<{ messageId?: string; headSha: string }> {
   const stateDir = params.stateDir ?? defaultStateDir()
   const [pr, quota] = await Promise.all([
-    fetchPrMetadata(params.repo, params.prNumber),
+    fetchPrMetadata(params.repo, params.prNumber, stateDir),
     inspectLocalQuota({ ledgerPath: join(stateDir, 'quota-ledger.json') }),
   ])
-  const card = buildApprovalCard({ pr, quota })
+  const mergePolicy = await fetchBaseLockedMergePolicy(params.repo, pr.baseSha, stateDir)
+  const card = buildApprovalCard({ pr, quota, mergePolicy })
   const messageId = await sendFeishuCard({
     target: params.target,
     card,
@@ -176,7 +179,7 @@ function parseCardPayload(rawActionValue: unknown): ApprovalActionPayload | Merg
     }
   }
   if (rec.kind !== 'devil_ci_approval') return null
-  const validChoices = new Set(['auto', 'agy-gemini', 'agy-claude', 'codex-local', 'openai-api', 'skip'])
+  const validChoices = new Set(['auto', 'auto-free', 'agy-gemini', 'agy-claude', 'codex-local', 'openai-api', 'skip'])
   if (typeof rec.choice !== 'string' || !validChoices.has(rec.choice)) return null
   return {
     kind: 'devil_ci_approval',
@@ -203,13 +206,94 @@ export async function runFeishuBridge(options: FeishuBridgeOptions): Promise<voi
     process.stdout.write(`[devil-feishu-bridge ${new Date().toISOString()}] ${msg}\n`)
   }
 
+  const dispatchAutoReview = async (
+    pr: Awaited<ReturnType<typeof listPendingApprovalPrs>>[number],
+    quota: Awaited<ReturnType<typeof inspectLocalQuota>>,
+    mergePolicy: Awaited<ReturnType<typeof fetchBaseLockedMergePolicy>>,
+  ): Promise<void> => {
+    const key = prKey(pr.repo, pr.number, pr.headSha)
+    const freeChannel = quota.recommendedFree!
+    const channelLabel = formatChannelShortLabel(freeChannel)
+    log(`自动派发审阅: ${key} -> ${channelLabel} (${quota.recommendedFreeReason}) merge.auto=${mergePolicy.auto}`)
+
+    await sendFeishuCard({
+      target: options.target,
+      card: buildRunningCard({
+        repo: pr.repo,
+        prNumber: pr.number,
+        headSha: pr.headSha,
+        channelLabel,
+        autoDispatched: true,
+        quotaReason: quota.recommendedFreeReason,
+        mergePolicy,
+        prUrl: pr.url,
+      }),
+      larkBinary,
+      larkProfile: options.larkProfile,
+    }).catch((e) => log(`发送自动开跑卡片失败 (${key}): ${e instanceof Error ? e.message : String(e)}`))
+
+    try {
+      const result = await runPrReview({
+        repo: pr.repo,
+        prNumber: pr.number,
+        channel: 'auto-free',
+        mode: options.mode ?? 'nightmare',
+        publishStatus: true,
+        triggerLabel: '本机自动派发（免费套餐）',
+        statusContext,
+        stateDir,
+        onProgress: (m) => log(`[${key}] ${m}`),
+      })
+
+      await sendFeishuCard({
+        target: options.target,
+        card: buildResultCard({
+          pr: result.pr,
+          resolution: result.resolution,
+          verdict: result.verdict,
+          quotaAfter: result.quotaAfter,
+          commentUrl: result.commentUrl,
+          checkRunUrl: result.checkRunUrl,
+          mergeResult: result.mergeResult,
+        }),
+        larkBinary,
+        larkProfile: options.larkProfile,
+      }).catch((e) => log(`发送结果卡片失败 (${key}): ${e instanceof Error ? e.message : String(e)}`))
+
+      const st = await readBridgeState(statePath)
+      st.completed[key] = {
+        finishedAt: new Date().toISOString(),
+        conclusion: result.verdict.conclusion,
+      }
+      await writeBridgeState(statePath, st)
+      log(`自动审阅完成: ${key} conclusion=${result.verdict.conclusion} merged=${Boolean(result.mergeResult?.merged)}`)
+    } catch (err: unknown) {
+      const message = err instanceof Error ? err.message : String(err)
+      log(`自动审阅异常 (${key}): ${message}`)
+      await sendFeishuCard({
+        target: options.target,
+        card: buildErrorCard({
+          repo: pr.repo,
+          prNumber: pr.number,
+          headSha: pr.headSha,
+          channelLabel,
+          errorMessage: message,
+        }),
+        larkBinary,
+        larkProfile: options.larkProfile,
+      }).catch(() => {})
+    } finally {
+      inFlight.delete(key)
+    }
+  }
+
   const pollPending = async () => {
     const state = await readBridgeState(statePath)
     let dirty = false
     for (const repo of options.repos) {
       let prs
       try {
-        prs = await listPendingApprovalPrs(repo, statusContext)
+        prs = await listPendingApprovalPrs(repo, statusContext, stateDir)
       } catch (err: unknown) {
         log(`轮询 ${repo} 失败: ${err instanceof Error ? err.message : String(err)}`)
         continue
@@ -218,8 +302,26 @@ export async function runFeishuBridge(options: FeishuBridgeOptions): Promise<voi
         const key = prKey(pr.repo, pr.number, pr.headSha)
         if (state.notified[key] || state.completed[key] || inFlight.has(key)) continue
         try {
-          const quota = await inspectLocalQuota({ ledgerPath: join(stateDir, 'quota-ledger.json') })
-          const card = buildApprovalCard({ pr, quota })
+          const [quota, mergePolicy] = await Promise.all([
+            inspectLocalQuota({ ledgerPath: join(stateDir, 'quota-ledger.json') }),
+            fetchBaseLockedMergePolicy(pr.repo, pr.baseSha, stateDir),
+          ])
+
+          if (options.autoDispatch && quota.recommendedFree) {
+            // Persist idempotent lock BEFORE launching async run so restarts or next poll tick never double-dispatch.
+            inFlight.add(key)
+            state.notified[key] = { sentAt: new Date().toISOString(), messageId: 'auto-dispatched' }
+            dirty = true
+            await writeBridgeState(statePath, state)
+            dirty = false
+            void dispatchAutoReview(pr, quota, mergePolicy)
+            continue
+          }
+
+          const degradedReason = options.autoDispatch && !quota.recommendedFree
+            ? quota.recommendedFreeReason
+            : undefined
+          const card = buildApprovalCard({ pr, quota, mergePolicy, degradedReason })
           const messageId = await sendFeishuCard({
             target: options.target,
             card,
@@ -228,9 +330,9 @@ export async function runFeishuBridge(options: FeishuBridgeOptions): Promise<voi
           })
           state.notified[key] = { sentAt: new Date().toISOString(), messageId }
           dirty = true
-          log(`已发送审批卡片: ${key} (msg=${messageId ?? 'unknown'})`)
+          log(`${degradedReason ? '免费套餐耗尽，已降级发送审批卡片' : '已发送审批卡片'}: ${key} (msg=${messageId ?? 'unknown'})`)
         } catch (err: unknown) {
-          log(`发送审批卡片失败 (${key}): ${err instanceof Error ? err.message : String(err)}`)
+          log(`处理待审 PR 失败 (${key}): ${err instanceof Error ? err.message : String(err)}`)
         }
       }
     }
@@ -263,11 +365,16 @@ export async function runFeishuBridge(options: FeishuBridgeOptions): Promise<voi
         log(`收到一键合并指令: ${key} (operator=${operatorId})`)
         let mergeRes
         try {
+          const prMeta = await fetchPrMetadata(payload.repo, payload.pr, stateDir).catch(() => null)
+          const mergePolicy = prMeta
+            ? await fetchBaseLockedMergePolicy(payload.repo, prMeta.baseSha, stateDir)
+            : undefined
           mergeRes = await mergePrDeterministic({
             repo: payload.repo,
             prNumber: payload.pr,
             expectedHeadSha: payload.head_sha,
-            deleteBranch: true,
+            method: mergePolicy?.method ?? 'squash',
+            deleteBranch: mergePolicy?.deleteBranch ?? true,
             stateDir,
           })
         } catch (err: unknown) {
@@ -338,6 +445,7 @@ export async function runFeishuBridge(options: FeishuBridgeOptions): Promise<voi
           mode: options.mode ?? 'nightmare',
           publishStatus: true,
           autoMerge: payload.auto_merge === true,
+          triggerLabel: '本机人工审批触发',
           statusContext,
           stateDir,
           onProgress: (m) => log(`[${key}] ${m}`),
@@ -432,7 +540,7 @@ export async function runFeishuBridge(options: FeishuBridgeOptions): Promise<voi
     }
   }
 
-  log(`启动飞书长连接监听 card.action.trigger (profile=${options.larkProfile ?? 'default'}, repos=${options.repos.join(',')})`)
+  log(`启动飞书长连接监听 card.action.trigger (profile=${options.larkProfile ?? 'default'}, autoDispatch=${Boolean(options.autoDispatch)}, repos=${options.repos.join(',')})`)
   const consumer = spawn(
     larkBinary,
     [...larkBaseArgs(options.larkProfile), 'event', 'consume', 'card.action.trigger', '--as', 'bot'],
@@ -496,6 +604,7 @@ export async function installMacLaunchAgent(params: {
   target: FeishuTarget
   larkProfile?: string
   allowedApprovers?: string[]
+  autoDispatch?: boolean
   envFile?: string
   label?: string
 }): Promise<{ plistPath: string; logPath: string; label: string }> {
@@ -527,6 +636,9 @@ export async function installMacLaunchAgent(params: {
   else if (params.target.userId) bridgeArgs.push('--user-id', params.target.userId)
   if (params.allowedApprovers && params.allowedApprovers.length > 0) {
     bridgeArgs.push('--approver', params.allowedApprovers.join(','))
+  }
+  if (params.autoDispatch) {
+    bridgeArgs.push('--auto-dispatch')
   }
 
   const envFile = params.envFile ? resolve(params.envFile) : join(projectRoot, '.env.local')

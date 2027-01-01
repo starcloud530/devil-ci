@@ -8,7 +8,13 @@ import {
   type QuotaSnapshot,
   type ReviewChannelId,
 } from './quota.ts'
-import type { DevilVerdict } from './types.ts'
+import type { DevilVerdict, PipelineMergePolicy } from './types.ts'
+
+function fmtMergePolicy(policy?: PipelineMergePolicy): string {
+  if (!policy?.auto) return '仅放行，人工确认合并（仓库 base 策略）'
+  const methodLabel = policy.method === 'merge' ? 'Merge' : policy.method === 'rebase' ? 'Rebase' : 'Squash'
+  return `过审全绿后自动 ${methodLabel} 合并${policy.deleteBranch ? '并删分支' : ''}（仓库 base 策略）`
+}
 
 export type ApprovalActionPayload = {
   kind: 'devil_ci_approval'
@@ -86,8 +92,10 @@ function makeButton(
 export function buildApprovalCard(params: {
   pr: PrMetadata
   quota: QuotaSnapshot
+  mergePolicy?: PipelineMergePolicy
+  degradedReason?: string
 }): Record<string, unknown> {
-  const { pr, quota } = params
+  const { pr, quota, mergePolicy, degradedReason } = params
   const recLabel = formatChannelShortLabel(quota.recommended)
   const basePayload = {
     kind: 'devil_ci_approval' as const,
@@ -95,6 +103,12 @@ export function buildApprovalCard(params: {
     pr: pr.number,
     head_sha: pr.headSha,
   }
+  const policyText = fmtMergePolicy(mergePolicy)
+  const noticeLines: string[] = []
+  if (degradedReason) {
+    noticeLines.push(`⚠️ **已自动降级为人工审批**：${degradedReason}（为避免静默消耗 OpenAI 赠金，请手动确认通道）。`)
+  }
+  noticeLines.push(`<font color='grey'>推荐：${quota.recommendedReason} ｜ 合并策略：${policyText}。点击按钮开始审阅，不点不扣额度。</font>`)
 
   return {
     schema: '2.0',
@@ -204,41 +218,14 @@ export function buildApprovalCard(params: {
         },
         {
           tag: 'markdown',
-          content: `<font color='grey'>推荐：${quota.recommendedReason}。点击按钮开始审阅，不点不扣额度。</font>`,
+          content: noticeLines.join('\n'),
         },
-        {
-          tag: 'column_set',
-          flex_mode: 'none',
-          horizontal_spacing: '8px',
-          columns: [
-            {
-              tag: 'column',
-              width: 'weighted',
-              weight: 1,
-              elements: [
-                makeButton(
-                  `批准执行（${recLabel}）`,
-                  { ...basePayload, choice: 'auto', auto_merge: false },
-                  'primary_filled',
-                  'fill',
-                ),
-              ],
-            },
-            {
-              tag: 'column',
-              width: 'weighted',
-              weight: 1,
-              elements: [
-                makeButton(
-                  '⚡ 批准并通过后自动合并',
-                  { ...basePayload, choice: 'auto', auto_merge: true },
-                  'primary',
-                  'fill',
-                ),
-              ],
-            },
-          ],
-        },
+        makeButton(
+          `批准执行（${recLabel}）`,
+          { ...basePayload, choice: 'auto' },
+          'primary_filled',
+          'fill',
+        ),
         {
           tag: 'column_set',
           flex_mode: 'none',
@@ -307,44 +294,85 @@ export function buildRunningCard(params: {
   prNumber: number
   headSha: string
   channelLabel: string
-  approverId: string
+  approverId?: string
+  autoDispatched?: boolean
+  quotaReason?: string
+  mergePolicy?: PipelineMergePolicy
+  actionsRunUrl?: string
+  prUrl?: string
 }): Record<string, unknown> {
+  const isAuto = params.autoDispatched === true
+  const title = isAuto
+    ? `Devil CI 已自动开跑 · ${params.repo}#${params.prNumber}`
+    : `Devil CI 审阅中 · ${params.repo}#${params.prNumber}`
+  const tagText = isAuto ? '自动执行' : '执行中'
+  const intro = isAuto
+    ? `基础门禁已全绿，已自动选用本机最充裕免费套餐 **${params.channelLabel}**${params.quotaReason ? `（${params.quotaReason}）` : ''} 在隔离只读 worktree 中执行 12 项 5 关魔鬼审阅 + 二审法官。`
+    : `已由审批人批准，正在本机隔离只读 worktree 中使用 **${params.channelLabel}** 执行 12 项 5 关魔鬼审阅 + 二审法官。`
+  const policyLine = params.mergePolicy
+    ? `\n合并策略：**${fmtMergePolicy(params.mergePolicy)}**`
+    : ''
+  const footerUrl = params.actionsRunUrl ?? (params.prUrl ? `${params.prUrl}/checks` : undefined)
+  const elements: Record<string, unknown>[] = [
+    {
+      tag: 'column_set',
+      flex_mode: 'none',
+      background_style: 'blue-50',
+      columns: [
+        {
+          tag: 'column',
+          width: 'weighted',
+          weight: 1,
+          padding: '8px',
+          elements: [
+            {
+              tag: 'markdown',
+              content: `${intro}${policyLine}\n<font color='grey'>各阶段进度会实时同步到 GitHub PR Checks（1. Plan ~ 6. Judge & Gate），完成后将推送完整报告。</font>`,
+            },
+          ],
+        },
+      ],
+    },
+  ]
+  if (footerUrl) {
+    elements.push({
+      tag: 'button',
+      text: { tag: 'plain_text', content: params.actionsRunUrl ? '查看 GitHub Actions 实时流水线' : '查看 GitHub PR Checks 实时进度' },
+      type: 'default',
+      width: 'fill',
+      behaviors: [
+        {
+          type: 'open_url',
+          default_url: footerUrl,
+          pc_url: '',
+          ios_url: '',
+          android_url: '',
+        },
+      ],
+    })
+  }
   return {
     schema: '2.0',
-    config: { update_multi: true, width_mode: 'default' },
+    config: {
+      update_multi: true,
+      width_mode: 'default',
+      summary: {
+        content: `[${tagText}] Devil CI · ${params.repo}#${params.prNumber} (${params.channelLabel})`,
+      },
+    },
     header: {
-      title: { tag: 'plain_text', content: `Devil CI 审阅中 · ${params.repo}#${params.prNumber}` },
+      title: { tag: 'plain_text', content: title },
       subtitle: { tag: 'plain_text', content: `提交 ${params.headSha.slice(0, 7)} · ${params.channelLabel} · 开始于 ${nowHms()}` },
       template: 'wathet',
       text_tag_list: [
-        { tag: 'text_tag', text: { tag: 'plain_text', content: '执行中' }, color: 'wathet' },
+        { tag: 'text_tag', text: { tag: 'plain_text', content: tagText }, color: 'wathet' },
       ],
     },
     body: {
       direction: 'vertical',
       padding: '12px 12px 16px 12px',
       vertical_spacing: '8px',
-      elements: [
-        {
-          tag: 'column_set',
-          flex_mode: 'none',
-          background_style: 'blue-50',
-          columns: [
-            {
-              tag: 'column',
-              width: 'weighted',
-              weight: 1,
-              padding: '8px',
-              elements: [
-                {
-                  tag: 'markdown',
-                  content: `已由审批人批准，正在本机隔离只读 worktree 中使用 **${params.channelLabel}** 执行 4 通道检察官 + 二审法官审阅。\n<font color='grey'>各阶段进度会实时同步到 GitHub PR Checks（1. Plan ~ 6. Judge & Gate），完成后本卡片将原地更新为最终结果。</font>`,
-                },
-              ],
-            },
-          ],
-        },
-      ],
+      elements,
     },
   }
 }

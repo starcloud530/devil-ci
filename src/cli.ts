@@ -5,7 +5,8 @@ import { resolve } from 'node:path'
 import { listBuiltinChecks } from './builtin-checks.ts'
 import { formatUsd } from './cost.ts'
 import { planDevilReview, runDevilReview, runJudgeFromLanes, runSingleLane } from './engine.ts'
-import { installMacLaunchAgent, runFeishuBridge, sendApprovalCardForPr } from './feishu-bridge.ts'
+import { installMacLaunchAgent, runFeishuBridge, sendApprovalCardForPr, sendFeishuCard } from './feishu-bridge.ts'
+import { buildErrorCard, buildResultCard, buildRunningCard } from './feishu-cards.ts'
 import { getGitHubAppClient, runPrReview } from './pr.ts'
 import { formatChannelShortLabel, inspectLocalQuota, type ReviewChannelId } from './quota.ts'
 import { extractPriorFindingsFromComment } from './render.ts'
@@ -142,10 +143,10 @@ function printHelp(): void {
     '  devil-ci extract-priors --input <comment.md> --output <priors.json>',
     '  devil-ci quota [--json]                                                       # 查看本机实时额度与推荐通道',
     '  devil-ci github-app-check --repo <owner/repo>                                 # 验证 GitHub App 私钥、安装授权与临时令牌换取',
-    '  devil-ci pr --repo <owner/repo> --pr <num> [--channel auto|agy-gemini|agy-claude|codex-local|openai-api] [--publish-status] [--auto-merge]',
+    '  devil-ci pr --repo <owner/repo> --pr <num> [--channel auto|auto-free|agy-gemini|agy-claude|codex-local|openai-api] [--publish-status] [--auto-merge] [--ignore-self-check <name>] [--notify-feishu]',
     '  devil-ci feishu-send-approval --repo <owner/repo> --pr <num> (--chat-id <oc_xxx> | --user-id <ou_xxx>) [--profile <name>]',
-    '  devil-ci feishu-bridge --repos <owner/repo,...> (--chat-id <oc_xxx> | --user-id <ou_xxx>) [--approver <ou_xxx>] [--profile <name>]',
-    '  devil-ci feishu-install-service --repos <owner/repo,...> (--chat-id <oc_xxx> | --user-id <ou_xxx>) [--approver <ou_xxx>] [--profile <name>]',
+    '  devil-ci feishu-bridge --repos <owner/repo,...> (--chat-id <oc_xxx> | --user-id <ou_xxx>) [--approver <ou_xxx>] [--profile <name>] [--auto-dispatch]',
+    '  devil-ci feishu-install-service --repos <owner/repo,...> (--chat-id <oc_xxx> | --user-id <ou_xxx>) [--approver <ou_xxx>] [--profile <name>] [--auto-dispatch]',
     '',
     '退出码：0=通过，1=阻断（有 P0/P1/高置信 P2），2=执行异常（Fail-Closed）',
     '',
@@ -256,12 +257,29 @@ async function main(): Promise<void> {
       return
     }
     const rawChannel = (strFlag(flags, 'channel') ?? 'auto') as ReviewChannelId
-    const validChannels = new Set<ReviewChannelId>(['auto', 'agy-gemini', 'agy-claude', 'codex-local', 'openai-api'])
+    const validChannels = new Set<ReviewChannelId>(['auto', 'auto-free', 'agy-gemini', 'agy-claude', 'codex-local', 'openai-api'])
     if (!validChannels.has(rawChannel)) {
       process.stderr.write(`未知 --channel: ${rawChannel}\n`)
       process.exitCode = 2
       return
     }
+    const notifyFeishu = flags['notify-feishu'] === true
+    const feishuProfile = strFlag(flags, 'feishu-profile') ?? process.env.DEVIL_CI_FEISHU_PROFILE?.trim()
+    const feishuChatId = strFlag(flags, 'feishu-chat-id') ?? process.env.DEVIL_CI_FEISHU_CHAT_ID?.trim()
+    const feishuUserId = strFlag(flags, 'feishu-user-id') ?? process.env.DEVIL_CI_FEISHU_USER_ID?.trim()
+    const feishuTarget = notifyFeishu && (feishuChatId || feishuUserId)
+      ? { chatId: feishuChatId, userId: feishuUserId }
+      : null
+    const actionsRunUrl = process.env.GITHUB_SERVER_URL && process.env.GITHUB_REPOSITORY && process.env.GITHUB_RUN_ID
+      ? `${process.env.GITHUB_SERVER_URL}/${process.env.GITHUB_REPOSITORY}/actions/runs/${process.env.GITHUB_RUN_ID}`
+      : undefined
+    const triggerLabel = actionsRunUrl
+      ? 'GitHub Actions Self-Hosted 自动执行'
+      : rawChannel === 'auto-free'
+        ? '本机自动执行（免费套餐）'
+        : '本机 CLI 审阅'
+    let startedHeadSha = 'unknown'
+    let startedLabel: string = rawChannel
     try {
       const result = await runPrReview({
         repo,
@@ -270,18 +288,69 @@ async function main(): Promise<void> {
         mode: strFlag(flags, 'mode') === 'strict' ? 'strict' : 'nightmare',
         publishStatus: flags['publish-status'] === true,
         autoMerge: flags['auto-merge'] === true,
+        ignoreSelfCheck: strFlag(flags, 'ignore-self-check'),
+        triggerLabel,
         statusContext: strFlag(flags, 'status-context'),
         concurrency: numFlag(flags, 'concurrency'),
         timeoutMs: (numFlag(flags, 'timeout-sec') ?? 600) * 1000,
         onProgress: (m) => process.stderr.write(`[devil-ci:pr] ${m}\n`),
+        onStarted: async ({ pr, resolution, quotaBefore, mergePolicy }) => {
+          startedHeadSha = pr.headSha
+          startedLabel = resolution.label
+          if (!feishuTarget) return
+          await sendFeishuCard({
+            target: feishuTarget,
+            larkProfile: feishuProfile,
+            card: buildRunningCard({
+              repo: pr.repo,
+              prNumber: pr.number,
+              headSha: pr.headSha,
+              channelLabel: resolution.label,
+              autoDispatched: true,
+              quotaReason: rawChannel === 'auto-free' ? quotaBefore.recommendedFreeReason : quotaBefore.recommendedReason,
+              mergePolicy,
+              actionsRunUrl,
+              prUrl: pr.url,
+            }),
+          }).catch((e) => process.stderr.write(`[devil-ci:pr] 飞书开跑通知发送失败（非致命）: ${e instanceof Error ? e.message : String(e)}\n`))
+        },
       })
+      if (feishuTarget) {
+        await sendFeishuCard({
+          target: feishuTarget,
+          larkProfile: feishuProfile,
+          card: buildResultCard({
+            pr: result.pr,
+            resolution: result.resolution,
+            verdict: result.verdict,
+            quotaAfter: result.quotaAfter,
+            commentUrl: result.commentUrl,
+            checkRunUrl: result.checkRunUrl,
+            mergeResult: result.mergeResult,
+          }),
+        }).catch((e) => process.stderr.write(`[devil-ci:pr] 飞书报告通知发送失败（非致命）: ${e instanceof Error ? e.message : String(e)}\n`))
+      }
       process.stdout.write(
-        `[devil-ci:pr] ${result.pr.repo}#${result.pr.number} engine=${result.resolution.label} conclusion=${result.verdict.conclusion} blocking=${result.verdict.blocking_findings.length} report=${result.reportPath}\n`,
+        `[devil-ci:pr] ${result.pr.repo}#${result.pr.number} engine=${result.resolution.label} conclusion=${result.verdict.conclusion} blocking=${result.verdict.blocking_findings.length} merged=${Boolean(result.mergeResult?.merged)} report=${result.reportPath}\n`,
       )
       if (result.verdict.conclusion === 'blocked') process.exitCode = 1
       else if (result.verdict.conclusion === 'error') process.exitCode = 2
     } catch (err: unknown) {
-      process.stderr.write(`[devil-ci:pr] FATAL: ${err instanceof Error ? err.message : String(err)}\n`)
+      const msg = err instanceof Error ? err.message : String(err)
+      if (feishuTarget) {
+        await sendFeishuCard({
+          target: feishuTarget,
+          larkProfile: feishuProfile,
+          card: buildErrorCard({
+            repo,
+            prNumber,
+            headSha: startedHeadSha,
+            channelLabel: startedLabel,
+            errorMessage: msg,
+          }),
+        }).catch(() => {})
+      }
+      process.stderr.write(`[devil-ci:pr] FATAL: ${msg}\n`)
       process.exitCode = 2
     }
     return
@@ -332,6 +401,7 @@ async function main(): Promise<void> {
         target: { chatId, userId },
         larkProfile: strFlag(flags, 'profile'),
         allowedApprovers,
+        autoDispatch: flags['auto-dispatch'] === true,
         envFile: strFlag(flags, 'env-file'),
       })
       process.stdout.write(
@@ -367,6 +437,7 @@ async function main(): Promise<void> {
         pollIntervalSec: numFlag(flags, 'poll-sec'),
         statusContext: strFlag(flags, 'status-context'),
         mode: strFlag(flags, 'mode') === 'strict' ? 'strict' : 'nightmare',
+        autoDispatch: flags['auto-dispatch'] === true,
       })
     } catch (err: unknown) {
       process.stderr.write(`[devil-ci:feishu-bridge] FATAL: ${err instanceof Error ? err.message : String(err)}\n`)

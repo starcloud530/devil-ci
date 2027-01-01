@@ -4,7 +4,7 @@ import { createServer } from 'node:http'
 import type { AddressInfo } from 'node:net'
 import test from 'node:test'
 
-import { buildApprovalCard, buildMergeResultCard, buildResultCard } from '../src/feishu-cards.ts'
+import { buildApprovalCard, buildMergeResultCard, buildResultCard, buildRunningCard } from '../src/feishu-cards.ts'
 import {
   buildAnnotationsFromVerdict,
   createGitHubAppJwt,
@@ -217,13 +217,61 @@ test('GitHubAppClient caches installation tokens, batches >50 Check Run annotati
     assert.equal(pendingSt.merged, false)
     assert.match(pendingSt.message, /Commit Status/)
 
-    // 4. Positive path: all green -> atomic CAS merge with expectedHeadSha + branch deleted!
+    // 3d. Self-hosted Actions job in_progress: blocked without ignoreInProgressCheckNames,
+    // allowed ONLY for that exact in-progress job when specified, NEVER allowed if another check is in_progress or if it failed!
     mockPrState.statuses = [{ context: 'devil-ci / 6. Judge & Gate', state: 'success' }]
-    const merged = await client.deterministicSquashMergePr({
+    mockPrState.checkRuns = [
+      { name: '0a. Core & Audit', status: 'completed', conclusion: 'success' },
+      { name: 'devil', status: 'in_progress', conclusion: null },
+    ]
+    const blockedBySelf = await client.deterministicMergePr({
       repo: 'example/demo',
       prNumber: 42,
       expectedHeadSha: mockPrState.headSha,
+    })
+    assert.equal(blockedBySelf.merged, false)
+    assert.match(blockedBySelf.message, /devil/)
+
+    // Even with ignoreInProgressCheckNames=['devil'], a DIFFERENT in_progress check must still block!
+    mockPrState.checkRuns = [
+      { name: 'Gitleaks secret scan', status: 'in_progress', conclusion: null },
+      { name: 'devil', status: 'in_progress', conclusion: null },
+    ]
+    const blockedByOther = await client.deterministicMergePr({
+      repo: 'example/demo',
+      prNumber: 42,
+      expectedHeadSha: mockPrState.headSha,
+      ignoreInProgressCheckNames: ['devil'],
+    })
+    assert.equal(blockedByOther.merged, false)
+    assert.match(blockedByOther.message, /Gitleaks/)
+
+    // Even with ignoreInProgressCheckNames=['devil'], a COMPLETED FAILURE on 'devil' must still block!
+    mockPrState.checkRuns = [
+      { name: '0a. Core & Audit', status: 'completed', conclusion: 'success' },
+      { name: 'devil', status: 'completed', conclusion: 'failure' },
+    ]
+    const blockedByFailedSelf = await client.deterministicMergePr({
+      repo: 'example/demo',
+      prNumber: 42,
+      expectedHeadSha: mockPrState.headSha,
+      ignoreInProgressCheckNames: ['devil'],
+    })
+    assert.equal(blockedByFailedSelf.merged, false)
+    assert.match(blockedByFailedSelf.message, /devil/)
+
+    // 4. Positive path: all green (with only self-hosted 'devil' job in_progress) -> atomic CAS merge + branch deleted!
+    mockPrState.checkRuns = [
+      { name: '0a. Core & Audit', status: 'completed', conclusion: 'success' },
+      { name: 'devil', status: 'in_progress', conclusion: null },
+    ]
+    const merged = await client.deterministicMergePr({
+      repo: 'example/demo',
+      prNumber: 42,
+      expectedHeadSha: mockPrState.headSha,
+      method: 'squash',
       deleteBranch: true,
+      ignoreInProgressCheckNames: ['devil'],
     })
     assert.equal(merged.merged, true)
     assert.equal(merged.actor, 'github-app')
@@ -330,11 +378,33 @@ test('buildAnnotationsFromVerdict maps P0/P1 to failure, P2 to warning, P3 to no
     openaiMonthlyEstimatedUsd: 0,
     recommended: 'agy-claude' as const,
     recommendedReason: 'Claude 95%',
+    recommendedFree: 'agy-claude' as const,
+    recommendedFreeReason: 'Claude 95%',
   }
 
-  const approvalCard = JSON.stringify(buildApprovalCard({ pr, quota }))
-  assert.match(approvalCard, /批准并通过后自动合并/)
-  assert.match(approvalCard, /"auto_merge":true/)
+  // Approval card no longer shows a per-click auto-merge button; instead it displays repo-level base-locked policy
+  const approvalCard = JSON.stringify(buildApprovalCard({
+    pr,
+    quota,
+    mergePolicy: { auto: true, method: 'squash', deleteBranch: true },
+    degradedReason: '本机免费套餐均已见底',
+  }))
+  assert.doesNotMatch(approvalCard, /批准并通过后自动合并/)
+  assert.match(approvalCard, /过审全绿后自动 Squash 合并并删分支/)
+  assert.match(approvalCard, /已自动降级为人工审批/)
+
+  const autoRunCard = JSON.stringify(buildRunningCard({
+    repo: pr.repo,
+    prNumber: pr.number,
+    headSha: pr.headSha,
+    channelLabel: '反重力 Claude/GPT',
+    autoDispatched: true,
+    quotaReason: '反重力 Claude 剩余 95%',
+    mergePolicy: { auto: true, method: 'squash', deleteBranch: true },
+    actionsRunUrl: 'https://github.com/example/demo/actions/runs/999',
+  }))
+  assert.match(autoRunCard, /已自动开跑/)
+  assert.match(autoRunCard, /查看 GitHub Actions 实时流水线/)
 
   const passCard = JSON.stringify(buildResultCard({
     pr,
