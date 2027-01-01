@@ -28,6 +28,7 @@ export type AgyExecResult = {
 }
 
 const VALID_AGY_EFFORTS = new Set(['none', 'low', 'medium', 'high', 'xhigh', 'max'])
+const MODEL_EMBEDS_EFFORT_RE = /-(?:none|low|medium|high|xhigh|max)$/i
 
 function parseJsonObject(text: string): unknown {
   const trimmed = text.trim()
@@ -112,7 +113,7 @@ export async function runAgyReadOnly(options: AgyExecOptions): Promise<AgyExecRe
   })
 
   const timeoutSec = Math.max(30, Math.ceil(options.timeoutMs / 1000))
-  const args: string[] = [
+  const baseArgs: string[] = [
     '--output-format', 'json',
     '--json-schema', resolve(options.schemaPath),
     '--disable-slash-commands',
@@ -120,13 +121,14 @@ export async function runAgyReadOnly(options: AgyExecOptions): Promise<AgyExecRe
     '--settings', readOnlySettings,
     '--print-timeout', `${timeoutSec}s`,
   ]
-  if (options.model?.trim()) {
-    args.push('--model', options.model.trim())
+  const modelName = options.model?.trim()
+  if (modelName) {
+    baseArgs.push('--model', modelName)
   }
   const effort = options.reasoningEffort?.trim().toLowerCase()
-  if (effort && VALID_AGY_EFFORTS.has(effort)) {
-    args.push('--effort', effort)
-  }
+  const modelEmbedsEffort = Boolean(modelName && MODEL_EMBEDS_EFFORT_RE.test(modelName))
+  const passEffort = Boolean(effort && VALID_AGY_EFFORTS.has(effort) && !modelEmbedsEffort)
+  const args = passEffort ? [...baseArgs, '--effort', effort!] : [...baseArgs]
 
   const promptPath = join(workDir, `${options.label}.prompt.txt`)
   const stdoutPath = join(workDir, `${options.label}.stdout.log`)
@@ -139,7 +141,7 @@ export async function runAgyReadOnly(options: AgyExecOptions): Promise<AgyExecRe
     DEVIL_CI_LABEL: options.label,
   }
 
-  const { code, stdout, stderr, timedOut } = await spawnWithTimeout(
+  let { code, stdout, stderr, timedOut } = await spawnWithTimeout(
     options.agyBinary,
     args,
     {
@@ -149,6 +151,20 @@ export async function runAgyReadOnly(options: AgyExecOptions): Promise<AgyExecRe
       timeoutMs: options.timeoutMs + 15_000,
     },
   )
+
+  // Compatibility fallback: if an agy model rejects --effort even without an effort suffix, retry once without --effort.
+  if (!timedOut && code !== 0 && passEffort && /--effort is not supported/i.test(`${stderr}\n${stdout}`)) {
+    ({ code, stdout, stderr, timedOut } = await spawnWithTimeout(
+      options.agyBinary,
+      baseArgs,
+      {
+        cwd: resolve(options.checkoutDir),
+        env,
+        stdin: options.prompt,
+        timeoutMs: options.timeoutMs + 15_000,
+      },
+    ))
+  }
 
   const secrets = [process.env.OPENAI_API_KEY, process.env.GITHUB_TOKEN, process.env.GH_TOKEN]
   await Promise.all([
