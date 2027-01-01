@@ -234,3 +234,37 @@ process.stdout.write(JSON.stringify({ status: 'SUCCESS', structured_output: out,
     await rm(root, { recursive: true, force: true })
   }
 })
+
+test('parsePipelineYaml parses and strictly validates base-locked merge policy', () => {
+  const valid = parsePipelineYaml(
+    [
+      'version: 1',
+      'extends: builtin:default',
+      'merge:',
+      '  auto: true',
+      '  method: rebase',
+      '  delete_branch: false',
+    ].join('\n'),
+    '.devilci/pipeline.yaml',
+  )
+  assert.deepEqual(valid.merge, {
+    auto: true,
+    method: 'rebase',
+    deleteBranch: false,
+  })
+
+  assert.throws(
+    () => parsePipelineYaml(
+      ['version: 1', 'extends: builtin:default', 'merge:', '  auto: yes'].join('\n'),
+      '.devilci/pipeline.yaml',
+    ),
+    /merge\.auto/,
+  )
+  assert.throws(
+    () => parsePipelineYaml(
+      ['version: 1', 'extends: builtin:default', 'merge:', '  method: fast-forward'].join('\n'),
+      '.devilci/pipeline.yaml',
+    ),
+    /merge\.method/,
+  )
+})

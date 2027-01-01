@@ -35,6 +35,10 @@ const MODEL_PRICING: Array<{ match: RegExp; price: ModelPricingPerMillion }> = [
   { match: /deepseek-v4(?:\.\d+)?-pro/i, price: { input: 1.32, cachedInput: 0.044, output: 3.96, label: 'deepseek-v4-pro' } },
   { match: /kimi-k3\.2-flash/i, price: { input: 0.3, cachedInput: 0.006, output: 1.2, label: 'kimi-k3.2-flash' } },
   { match: /kimi-k3\.1-pro/i, price: { input: 2.0, cachedInput: 0.2, output: 10.0, label: 'kimi-k3.1-pro' } },
+  // Gemini 4 series (Gemini Developer API official pricing)
+  { match: /gemini-4-neon/i, price: { input: 3.0, cachedInput: 0.15, output: 15.0, label: 'gemini-4-neon' } },
+  { match: /gemini-4-carbon/i, price: { input: 1.5, cachedInput: 0.075, output: 7.5, label: 'gemini-4-carbon' } },
+  { match: /gemini-4-hydrogen/i, price: { input: 0.5, cachedInput: 0.025, output: 3.0, label: 'gemini-4-hydrogen' } },
   // Reasoning o-series
   { match: /o3-mini|o4-mini/i, price: { input: 1.1, cachedInput: 0.275, output: 4.4, label: 'o4-mini' } },
   { match: /o3/i, price: { input: 2.0, cachedInput: 0.5, output: 8.0, label: 'o3' } },

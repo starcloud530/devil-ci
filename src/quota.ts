@@ -6,7 +6,9 @@ import { promisify } from 'node:util'
 
 const execFileAsync = promisify(execFile)
 
-export type ReviewChannelId = 'auto' | 'agy-gemini' | 'agy-claude' | 'codex-local' | 'openai-api'
+export type ReviewChannelId = 'auto' | 'auto-free' | 'agy-gemini' | 'agy-claude' | 'codex-local' | 'openai-api' | 'gemini-api'
+export type ConcreteChannelId = Exclude<ReviewChannelId, 'auto' | 'auto-free'>
+export type FreeChannelId = Exclude<ConcreteChannelId, 'openai-api' | 'gemini-api'>
 
 export type AgyBucketQuota = {
   id: string
@@ -33,8 +35,10 @@ export type QuotaLedger = {
     codexLocalRuns: number
     codexLastRateLimitedAt?: string
     openaiApiRuns: number
+    geminiApiRuns?: number
   }>
   monthlyOpenAiEstimatedUsd: Record<string, number>
+  monthlyGeminiEstimatedUsd?: Record<string, number>
 }
 
 export type CodexWindowQuota = {
@@ -68,14 +72,19 @@ export type QuotaSnapshot = {
   openaiApiConfigured: boolean
   openaiMonthlyBudgetUsd: number
   openaiMonthlyEstimatedUsd: number
-  recommended: Exclude<ReviewChannelId, 'auto'>
+  geminiApiConfigured: boolean
+  geminiMonthlyEstimatedUsd: number
+  recommended: ConcreteChannelId
   recommendedReason: string
+  recommendedFree: FreeChannelId | null
+  recommendedFreeReason: string
 }
 
 export type ChannelResolution = {
-  channel: Exclude<ReviewChannelId, 'auto'>
+  channel: ConcreteChannelId
   label: string
-  backend: 'agy' | 'codex' | 'openai-agent'
+  tier: 1 | 2 | 3 | 4 | 5
+  backend: 'agy' | 'codex' | 'openai-agent' | 'gemini-agent'
   prosecutorModel?: string
   judgeModel?: string
   prosecutorEffort: string
@@ -110,14 +119,17 @@ export async function readQuotaLedger(ledgerPath = defaultLedgerPath()): Promise
       monthlyOpenAiEstimatedUsd: raw.monthlyOpenAiEstimatedUsd && typeof raw.monthlyOpenAiEstimatedUsd === 'object'
         ? raw.monthlyOpenAiEstimatedUsd
         : {},
+      monthlyGeminiEstimatedUsd: raw.monthlyGeminiEstimatedUsd && typeof raw.monthlyGeminiEstimatedUsd === 'object'
+        ? raw.monthlyGeminiEstimatedUsd
+        : {},
     }
   } catch {
-    return { schema_version: 1, daily: {}, monthlyOpenAiEstimatedUsd: {} }
+    return { schema_version: 1, daily: {}, monthlyOpenAiEstimatedUsd: {}, monthlyGeminiEstimatedUsd: {} }
   }
 }
 
 export async function recordChannelRun(params: {
-  channel: Exclude<ReviewChannelId, 'auto'>
+  channel: ConcreteChannelId
   estimatedCostUsd?: number | null
   rateLimited?: boolean
   ledgerPath?: string
@@ -143,6 +155,13 @@ export async function recordChannelRun(params: {
     if (typeof params.estimatedCostUsd === 'number' && params.estimatedCostUsd > 0) {
       const prev = ledger.monthlyOpenAiEstimatedUsd[month] ?? 0
       ledger.monthlyOpenAiEstimatedUsd[month] = Math.round((prev + params.estimatedCostUsd) * 10_000) / 10_000
+    }
+  } else if (params.channel === 'gemini-api') {
+    entry.geminiApiRuns = (entry.geminiApiRuns ?? 0) + 1
+    if (typeof params.estimatedCostUsd === 'number' && params.estimatedCostUsd > 0) {
+      ledger.monthlyGeminiEstimatedUsd ??= {}
+      const prev = ledger.monthlyGeminiEstimatedUsd[month] ?? 0
+      ledger.monthlyGeminiEstimatedUsd[month] = Math.round((prev + params.estimatedCostUsd) * 10_000) / 10_000
     }
   }
   ledger.daily[day] = entry
@@ -382,6 +401,65 @@ export async function readLocalCodexQuota(codexHome: string, now = new Date()): 
   return null
 }
 
+/**
+ * Strict 5-tier priority waterfall (free tiers #1 -> #2 -> #3):
+ *   #1 Google 反重力 Gemini Neon High (agy-gemini)
+ *   #2 Google 反重力 Claude (agy-claude)
+ *   #3 本机 Codex Astra 6.3 High (codex-local)
+ * Never silently selects paid API tiers (#4 openai-api / #5 gemini-api).
+ */
+export function chooseBestFreeChannel(input: {
+  agyGemini: AgyGroupQuota | null
+  agyClaude: AgyGroupQuota | null
+  codexReady: boolean
+  codexRemainingPct?: number | null
+  codexRateLimitedRecently: boolean
+}): { channel: FreeChannelId | null; reason: string } {
+  const geminiMin = input.agyGemini?.minPct ?? -1
+  const claudeMin = input.agyClaude?.minPct ?? -1
+  const codexAvailable = input.codexReady && !input.codexRateLimitedRecently
+  const codexPctKnown = codexAvailable && typeof input.codexRemainingPct === 'number'
+  const codexMin = codexPctKnown ? input.codexRemainingPct! : -1
+
+  // Pass 1: strictly follow priority order #1 -> #2 -> #3 when healthy (>= 10% remaining, or Codex available without depleted snapshot)
+  if (geminiMin >= 10) {
+    return {
+      channel: 'agy-gemini',
+      reason: `#1 反重力 Gemini Neon High 剩余 ${geminiMin}%（按优先级首选）`,
+    }
+  }
+  if (claudeMin >= 10) {
+    return {
+      channel: 'agy-claude',
+      reason: `#2 反重力 Claude 剩余 ${claudeMin}%（#1 额度不足，按优先级切换）`,
+    }
+  }
+  if (codexAvailable && (!codexPctKnown || codexMin >= 10)) {
+    return {
+      channel: 'codex-local',
+      reason: codexPctKnown
+        ? `#3 Codex Astra 6.3 High 剩余 ${codexMin}%（#1/#2 额度不足，按优先级切换）`
+        : '#3 Codex Astra 6.3 High 就绪（#1/#2 额度不足，按优先级切换）',
+    }
+  }
+
+  // Pass 2: if all healthy thresholds missed, still respect strict priority order #1 -> #2 -> #3 for any > 0% remainder
+  if (geminiMin > 0) {
+    return { channel: 'agy-gemini', reason: `#1 反重力 Gemini Neon High 尚有余量 (${geminiMin}%)` }
+  }
+  if (claudeMin > 0) {
+    return { channel: 'agy-claude', reason: `#2 反重力 Claude 尚有余量 (${claudeMin}%)` }
+  }
+  if (codexMin > 0) {
+    return { channel: 'codex-local', reason: `#3 Codex Astra 6.3 High 尚有余量 (${codexMin}%)` }
+  }
+
+  return {
+    channel: null,
+    reason: '本机免费通道（#1 反重力 Gemini / #2 反重力 Claude / #3 Codex）额度均已见底或不可用',
+  }
+}
+
 export function chooseRecommendedChannel(input: {
   agyGemini: AgyGroupQuota | null
   agyClaude: AgyGroupQuota | null
@@ -389,53 +467,26 @@ export function chooseRecommendedChannel(input: {
   codexRemainingPct?: number | null
   codexRateLimitedRecently: boolean
   openaiApiConfigured: boolean
-}): { channel: Exclude<ReviewChannelId, 'auto'>; reason: string } {
-  const claudeMin = input.agyClaude?.minPct ?? -1
-  const geminiMin = input.agyGemini?.minPct ?? -1
-  const codexMin = input.codexReady && !input.codexRateLimitedRecently
-    ? (typeof input.codexRemainingPct === 'number' ? input.codexRemainingPct : -1)
-    : -1
-
-  const candidates: Array<{ channel: Exclude<ReviewChannelId, 'auto'>; pct: number; label: string }> = [
-    { channel: 'agy-claude', pct: claudeMin, label: '反重力 Claude' },
-    { channel: 'agy-gemini', pct: geminiMin, label: '反重力 Gemini' },
-    { channel: 'codex-local', pct: codexMin, label: '本机 Codex' },
-  ]
-  const ranked = candidates.filter((c) => c.pct >= 15)
-
-  if (ranked.length > 0) {
-    ranked.sort((a, b) => b.pct - a.pct)
-    const best = ranked[0]!
-    return {
-      channel: best.channel,
-      reason: `${best.label} 剩余 ${best.pct}%（最充裕）`,
-    }
-  }
-  if (input.codexReady && !input.codexRateLimitedRecently && (input.codexRemainingPct === null || input.codexRemainingPct === undefined)) {
-    return {
-      channel: 'codex-local',
-      reason: '反重力额度偏低，自动切本机 Codex 套餐',
-    }
-  }
-  if (claudeMin > 0 || geminiMin > 0 || codexMin > 0) {
-    const best = [
-      { channel: 'agy-claude' as const, pct: claudeMin, label: '反重力 Claude' },
-      { channel: 'agy-gemini' as const, pct: geminiMin, label: '反重力 Gemini' },
-      { channel: 'codex-local' as const, pct: codexMin, label: '本机 Codex' },
-    ].sort((a, b) => b.pct - a.pct)[0]!
-    return {
-      channel: best.channel,
-      reason: `${best.label} 仍有剩余额度 (${best.pct}%)`,
-    }
+  geminiApiConfigured?: boolean
+}): { channel: ConcreteChannelId; reason: string } {
+  const free = chooseBestFreeChannel(input)
+  if (free.channel) {
+    return { channel: free.channel, reason: free.reason }
   }
   if (input.openaiApiConfigured) {
     return {
       channel: 'openai-api',
-      reason: '本机套餐额度不足，回退云端 OpenAI API 赠金',
+      reason: '本机免费通道均不足，推荐 #4 OpenAI API Sol 6.2 High（付费 API，需确认）',
+    }
+  }
+  if (input.geminiApiConfigured) {
+    return {
+      channel: 'gemini-api',
+      reason: '前 4 通道均不足，推荐 #5 Gemini API Neon High（付费 API，需确认）',
     }
   }
   return {
-    channel: input.codexReady ? 'codex-local' : 'agy-claude',
+    channel: input.codexReady ? 'codex-local' : 'agy-gemini',
     reason: '默认回退通道',
   }
 }
@@ -477,8 +528,17 @@ export async function inspectLocalQuota(options?: {
   const codexRateLimitedRecently = lastLimitedMs > 0 && (now.getTime() - lastLimitedMs) < 3 * 60 * 60 * 1000
 
   const openaiApiConfigured = Boolean(process.env.OPENAI_API_KEY?.trim())
+  const geminiApiConfigured = Boolean(process.env.GEMINI_API_KEY?.trim())
+  const geminiMonthUsd = ledger.monthlyGeminiEstimatedUsd?.[monthKey(now)] ?? 0
   const codexReady = Boolean(codexBinary && codexLoggedIn)
 
+  const recFree = chooseBestFreeChannel({
+    agyGemini,
+    agyClaude,
+    codexReady,
+    codexRemainingPct: codexQuota?.minRemainingPct ?? null,
+    codexRateLimitedRecently,
+  })
   const rec = chooseRecommendedChannel({
     agyGemini,
     agyClaude,
@@ -486,6 +546,7 @@ export async function inspectLocalQuota(options?: {
     codexRemainingPct: codexQuota?.minRemainingPct ?? null,
     codexRateLimitedRecently,
     openaiApiConfigured,
+    geminiApiConfigured,
   })
 
   return {
@@ -503,8 +564,12 @@ export async function inspectLocalQuota(options?: {
     openaiApiConfigured,
     openaiMonthlyBudgetUsd: monthlyBudget,
     openaiMonthlyEstimatedUsd: monthUsd,
+    geminiApiConfigured,
+    geminiMonthlyEstimatedUsd: geminiMonthUsd,
     recommended: rec.channel,
     recommendedReason: rec.reason,
+    recommendedFree: recFree.channel,
+    recommendedFreeReason: recFree.reason,
   }
 }
 
@@ -512,16 +577,27 @@ export function resolveChannelConfig(
   requested: ReviewChannelId,
   snapshot: QuotaSnapshot,
 ): ChannelResolution {
-  const channel: Exclude<ReviewChannelId, 'auto'> = requested === 'auto' ? snapshot.recommended : requested
+  let channel: ConcreteChannelId
+  if (requested === 'auto-free') {
+    if (!snapshot.recommendedFree) {
+      throw new Error(`no_free_channel_available: ${snapshot.recommendedFreeReason}（auto-free 模式已暂停并等待人工确认，禁止静默消耗付费 API）`)
+    }
+    channel = snapshot.recommendedFree
+  } else if (requested === 'auto') {
+    channel = snapshot.recommended
+  } else {
+    channel = requested
+  }
 
   if (channel === 'agy-gemini') {
     return {
       channel,
-      label: '反重力 Gemini',
+      tier: 1,
+      label: '反重力 Gemini Neon High',
       backend: 'agy',
-      prosecutorModel: process.env.DEVIL_CI_AGY_GEMINI_PROSECUTOR_MODEL?.trim() || 'gemini-4-neon-medium',
+      prosecutorModel: process.env.DEVIL_CI_AGY_GEMINI_PROSECUTOR_MODEL?.trim() || 'gemini-4-neon-high',
       judgeModel: process.env.DEVIL_CI_AGY_GEMINI_JUDGE_MODEL?.trim() || 'gemini-4-neon-high',
-      prosecutorEffort: 'medium',
+      prosecutorEffort: 'high',
       judgeEffort: 'high',
       agyBinary: snapshot.agyBinary,
     }
@@ -529,11 +605,12 @@ export function resolveChannelConfig(
   if (channel === 'agy-claude') {
     return {
       channel,
-      label: '反重力 Claude/GPT',
+      tier: 2,
+      label: '反重力 Claude (Sonnet/Opus High)',
       backend: 'agy',
-      prosecutorModel: process.env.DEVIL_CI_AGY_CLAUDE_PROSECUTOR_MODEL?.trim() || 'claude-sonnet-5-5-medium',
+      prosecutorModel: process.env.DEVIL_CI_AGY_CLAUDE_PROSECUTOR_MODEL?.trim() || 'claude-sonnet-5-5-high',
       judgeModel: process.env.DEVIL_CI_AGY_CLAUDE_JUDGE_MODEL?.trim() || 'claude-opus-5-5-high',
-      prosecutorEffort: 'medium',
+      prosecutorEffort: 'high',
       judgeEffort: 'high',
       agyBinary: snapshot.agyBinary,
     }
@@ -541,32 +618,47 @@ export function resolveChannelConfig(
   if (channel === 'codex-local') {
     return {
       channel,
-      label: '本机 Codex 套餐',
+      tier: 3,
+      label: 'Codex Astra 6.3 High',
       backend: 'codex',
-      prosecutorModel: process.env.DEVIL_CI_CODEX_LOCAL_PROSECUTOR_MODEL?.trim() || undefined,
-      judgeModel: process.env.DEVIL_CI_CODEX_LOCAL_JUDGE_MODEL?.trim() || undefined,
-      prosecutorEffort: 'medium',
+      prosecutorModel: process.env.DEVIL_CI_CODEX_LOCAL_PROSECUTOR_MODEL?.trim() || 'gpt-6.3-astra',
+      judgeModel: process.env.DEVIL_CI_CODEX_LOCAL_JUDGE_MODEL?.trim() || 'gpt-6.3-astra',
+      prosecutorEffort: 'high',
       judgeEffort: 'high',
       codexUseLocalLogin: true,
       codexBinary: snapshot.codexBinary ?? 'codex',
     }
   }
+  if (channel === 'gemini-api') {
+    return {
+      channel: 'gemini-api',
+      tier: 5,
+      label: 'Gemini API Neon High',
+      backend: 'gemini-agent',
+      prosecutorModel: process.env.DEVIL_CI_GEMINI_PROSECUTOR_MODEL?.trim() || 'gemini-4-neon',
+      judgeModel: process.env.DEVIL_CI_GEMINI_JUDGE_MODEL?.trim() || 'gemini-4-neon',
+      prosecutorEffort: 'high',
+      judgeEffort: 'high',
+    }
+  }
   return {
     channel: 'openai-api',
-    label: '云端 OpenAI GPT-6 赠金',
+    tier: 4,
+    label: 'OpenAI API Sol 6.2 High',
     backend: 'openai-agent',
-    prosecutorModel: process.env.DEVIL_CI_OPENAI_PROSECUTOR_MODEL?.trim() || 'gpt-6.1-terra',
+    prosecutorModel: process.env.DEVIL_CI_OPENAI_PROSECUTOR_MODEL?.trim() || 'gpt-6.2-sol',
     judgeModel: process.env.DEVIL_CI_OPENAI_JUDGE_MODEL?.trim() || 'gpt-6.2-sol',
-    prosecutorEffort: 'medium',
+    prosecutorEffort: 'high',
     judgeEffort: 'high',
   }
 }
 
-export function formatChannelShortLabel(channel: Exclude<ReviewChannelId, 'auto'>): string {
+export function formatChannelShortLabel(channel: ConcreteChannelId): string {
   switch (channel) {
-    case 'agy-gemini': return '反重力 Gemini'
-    case 'agy-claude': return '反重力 Claude/GPT'
-    case 'codex-local': return '本机 Codex'
-    case 'openai-api': return 'OpenAI GPT-6 赠金'
+    case 'agy-gemini': return '反重力 Gemini Neon High'
+    case 'agy-claude': return '反重力 Claude'
+    case 'codex-local': return 'Codex Astra 6.3 High'
+    case 'openai-api': return 'OpenAI Sol 6.2 High'
+    case 'gemini-api': return 'Gemini API Neon High'
   }
 }

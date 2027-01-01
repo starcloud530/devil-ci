@@ -156,7 +156,7 @@ function buildReadOnlyToolDefs() {
   ]
 }
 
-async function runReadOnlyTool(
+export async function runReadOnlyTool(
   name: string,
   rawArgs: string,
   ctx: { checkoutDir: string; defaultBaseSha?: string; defaultHeadSha?: string },

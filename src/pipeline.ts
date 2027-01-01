@@ -14,7 +14,7 @@ import {
   type BuiltinScopeKind,
 } from './builtin-checks.ts'
 import { assertSafeRelativePath, readFileAtCommit } from './git.ts'
-import type { DevilMode, PipelineDefinition, PipelineStage, PipelineStep } from './types.ts'
+import type { DevilMode, MergeMethod, PipelineDefinition, PipelineMergePolicy, PipelineStage, PipelineStep } from './types.ts'
 
 export {
   BUILTIN_CHECKS_CATALOG,
@@ -77,11 +77,12 @@ export function parsePipelineYaml(yamlText: string, sourcePath: string): Pipelin
   let mode: DevilMode | undefined
   let judgeName: string | undefined
   let extendsPreset: BuiltinPresetId | undefined
+  let mergePolicy: PipelineMergePolicy | undefined
   const disabledStepIds = new Set<string>()
   const globalRulesPaths: string[] = []
   const stages: PipelineStage[] = []
 
-  let topListSection: 'stages' | 'disable' | 'rules' | null = null
+  let topListSection: 'stages' | 'disable' | 'rules' | 'merge' | null = null
   let currentStage: PipelineStage | null = null
   let currentStep: PipelineStep | null = null
   let activeListField: 'focus' | 'paths' | 'rules' | null = null
@@ -104,6 +105,11 @@ export function parsePipelineYaml(yamlText: string, sourcePath: string): Pipelin
       }
       if (trimmed === 'rules:') {
         topListSection = 'rules'
+        continue
+      }
+      if (trimmed === 'merge:') {
+        topListSection = 'merge'
+        mergePolicy ??= { auto: false, method: 'squash', deleteBranch: true }
         continue
       }
       topListSection = null
@@ -139,6 +145,31 @@ export function parsePipelineYaml(yamlText: string, sourcePath: string): Pipelin
     if (topListSection === 'rules' && trimmed.startsWith('- ')) {
       const r = unquote(trimmed.slice(2))
       if (r) globalRulesPaths.push(assertSafeRelativePath(r))
+      continue
+    }
+
+    if (topListSection === 'merge') {
+      const kv = /^([a-zA-Z0-9_-]+):\s*(.*)$/.exec(trimmed)
+      if (!kv) continue
+      const mKey = kv[1]!
+      const mVal = unquote(kv[2]!)
+      mergePolicy ??= { auto: false, method: 'squash', deleteBranch: true }
+      if (mKey === 'auto') {
+        if (mVal !== 'true' && mVal !== 'false') {
+          throw new Error(`pipeline_invalid (${sourcePath}): merge.auto 必须为 true 或 false，实际为 "${mVal}"`)
+        }
+        mergePolicy.auto = mVal === 'true'
+      } else if (mKey === 'method') {
+        if (mVal !== 'squash' && mVal !== 'merge' && mVal !== 'rebase') {
+          throw new Error(`pipeline_invalid (${sourcePath}): merge.method 必须为 squash|merge|rebase，实际为 "${mVal}"`)
+        }
+        mergePolicy.method = mVal as MergeMethod
+      } else if (mKey === 'delete_branch') {
+        if (mVal !== 'true' && mVal !== 'false') {
+          throw new Error(`pipeline_invalid (${sourcePath}): merge.delete_branch 必须为 true 或 false，实际为 "${mVal}"`)
+        }
+        mergePolicy.deleteBranch = mVal === 'true'
+      }
       continue
     }
 
@@ -323,6 +354,7 @@ export function parsePipelineYaml(yamlText: string, sourcePath: string): Pipelin
     sourcePath,
     mode,
     judgeName: resolvedJudgeName,
+    merge: mergePolicy,
     stages: normalizedStages,
   }
 }

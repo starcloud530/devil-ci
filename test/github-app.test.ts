@@ -4,7 +4,7 @@ import { createServer } from 'node:http'
 import type { AddressInfo } from 'node:net'
 import test from 'node:test'
 
-import { buildApprovalCard, buildMergeResultCard, buildResultCard } from '../src/feishu-cards.ts'
+import { buildApprovalCard, buildMergeResultCard, buildResultCard, buildRunningCard } from '../src/feishu-cards.ts'
 import {
   buildAnnotationsFromVerdict,
   createGitHubAppJwt,
@@ -217,13 +217,61 @@ test('GitHubAppClient caches installation tokens, batches >50 Check Run annotati
     assert.equal(pendingSt.merged, false)
     assert.match(pendingSt.message, /Commit Status/)
 
-    // 4. Positive path: all green -> atomic CAS merge with expectedHeadSha + branch deleted!
+    // 3d. Self-hosted Actions job in_progress: blocked without ignoreInProgressCheckNames,
+    // allowed ONLY for that exact in-progress job when specified, NEVER allowed if another check is in_progress or if it failed!
     mockPrState.statuses = [{ context: 'devil-ci / 6. Judge & Gate', state: 'success' }]
-    const merged = await client.deterministicSquashMergePr({
+    mockPrState.checkRuns = [
+      { name: '0a. Core & Audit', status: 'completed', conclusion: 'success' },
+      { name: 'devil', status: 'in_progress', conclusion: null },
+    ]
+    const blockedBySelf = await client.deterministicMergePr({
       repo: 'example/demo',
       prNumber: 42,
       expectedHeadSha: mockPrState.headSha,
+    })
+    assert.equal(blockedBySelf.merged, false)
+    assert.match(blockedBySelf.message, /devil/)
+
+    // Even with ignoreInProgressCheckNames=['devil'], a DIFFERENT in_progress check must still block!
+    mockPrState.checkRuns = [
+      { name: 'Gitleaks secret scan', status: 'in_progress', conclusion: null },
+      { name: 'devil', status: 'in_progress', conclusion: null },
+    ]
+    const blockedByOther = await client.deterministicMergePr({
+      repo: 'example/demo',
+      prNumber: 42,
+      expectedHeadSha: mockPrState.headSha,
+      ignoreInProgressCheckNames: ['devil'],
+    })
+    assert.equal(blockedByOther.merged, false)
+    assert.match(blockedByOther.message, /Gitleaks/)
+
+    // Even with ignoreInProgressCheckNames=['devil'], a COMPLETED FAILURE on 'devil' must still block!
+    mockPrState.checkRuns = [
+      { name: '0a. Core & Audit', status: 'completed', conclusion: 'success' },
+      { name: 'devil', status: 'completed', conclusion: 'failure' },
+    ]
+    const blockedByFailedSelf = await client.deterministicMergePr({
+      repo: 'example/demo',
+      prNumber: 42,
+      expectedHeadSha: mockPrState.headSha,
+      ignoreInProgressCheckNames: ['devil'],
+    })
+    assert.equal(blockedByFailedSelf.merged, false)
+    assert.match(blockedByFailedSelf.message, /devil/)
+
+    // 4. Positive path: all green (with only self-hosted 'devil' job in_progress) -> atomic CAS merge + branch deleted!
+    mockPrState.checkRuns = [
+      { name: '0a. Core & Audit', status: 'completed', conclusion: 'success' },
+      { name: 'devil', status: 'in_progress', conclusion: null },
+    ]
+    const merged = await client.deterministicMergePr({
+      repo: 'example/demo',
+      prNumber: 42,
+      expectedHeadSha: mockPrState.headSha,
+      method: 'squash',
       deleteBranch: true,
+      ignoreInProgressCheckNames: ['devil'],
     })
     assert.equal(merged.merged, true)
     assert.equal(merged.actor, 'github-app')
@@ -328,24 +376,81 @@ test('buildAnnotationsFromVerdict maps P0/P1 to failure, P2 to warning, P3 to no
     openaiApiConfigured: false,
     openaiMonthlyBudgetUsd: 200,
     openaiMonthlyEstimatedUsd: 0,
-    recommended: 'agy-claude' as const,
-    recommendedReason: 'Claude 95%',
+    geminiApiConfigured: true,
+    geminiMonthlyEstimatedUsd: 0,
+    recommended: 'agy-gemini' as const,
+    recommendedReason: '#1 反重力 Gemini Neon High 剩余 90%',
+    recommendedFree: 'agy-gemini' as const,
+    recommendedFreeReason: '#1 反重力 Gemini Neon High 剩余 90%',
   }
 
-  const approvalCard = JSON.stringify(buildApprovalCard({ pr, quota }))
-  assert.match(approvalCard, /批准并通过后自动合并/)
-  assert.match(approvalCard, /"auto_merge":true/)
+  // Approval card no longer shows a per-click auto-merge button; instead it displays repo-level base-locked policy
+  const approvalCard = JSON.stringify(buildApprovalCard({
+    pr,
+    quota,
+    mergePolicy: { auto: true, method: 'squash', deleteBranch: true },
+    degradedReason: '本机免费套餐均已见底',
+  }))
+  assert.doesNotMatch(approvalCard, /批准并通过后自动合并/)
+  assert.match(approvalCard, /过审全绿后自动 Squash 合并并删分支/)
+  assert.match(approvalCard, /已自动降级为人工审批/)
+
+  const autoRunCard = JSON.stringify(buildRunningCard({
+    repo: pr.repo,
+    prNumber: pr.number,
+    prTitle: pr.title,
+    prAuthor: pr.author,
+    headRefName: pr.headRefName,
+    baseRefName: pr.baseRefName,
+    headSha: pr.headSha,
+    channelLabel: '反重力 Gemini Neon High',
+    channelTier: 1,
+    autoDispatched: true,
+    quotaReason: '#1 反重力 Gemini Neon High 剩余 90%',
+    mergePolicy: { auto: true, method: 'squash', deleteBranch: true },
+    actionsRunUrl: 'https://github.com/example/demo/actions/runs/999',
+  }))
+  assert.match(autoRunCard, /Devil CI Started/)
+  assert.match(autoRunCard, /View Actions Run/)
 
   const passCard = JSON.stringify(buildResultCard({
     pr,
-    resolution: { channel: 'agy-claude', label: '反重力 Claude', backend: 'agy', prosecutorEffort: 'medium', judgeEffort: 'high' },
+    resolution: { channel: 'agy-gemini', tier: 1, label: '反重力 Gemini Neon High', backend: 'agy', prosecutorEffort: 'high', judgeEffort: 'high' },
     verdict: { ...verdict, blocking_findings: [] },
     quotaAfter: quota,
+    commentUrl: 'https://github.com/example/demo/pull/42#issuecomment-1',
     checkRunUrl: 'https://github.com/example/demo/runs/777',
+    actionsRunUrl: 'https://github.com/example/demo/actions/runs/999',
+    baseChecks: [
+      { name: '0a. Core & Audit', status: 'completed', conclusion: 'success', durationMs: 77_000, htmlUrl: 'https://github.com/example/demo/runs/101' },
+      { name: '0b. Orchestrate Tests', status: 'completed', conclusion: 'success', durationMs: 59_000, htmlUrl: 'https://github.com/example/demo/runs/102' },
+    ],
+    stageSummaries: [
+      { id: 'stage-1', name: '1. 交付与文档', status: 'passed', durationMs: 34_000, subSummary: '1a · 1b · 1c (0 阻断)', detailsUrl: 'https://github.com/example/demo/runs/201' },
+      { id: 'judge', name: '6. Judge & Gate', status: 'passed', durationMs: 18_000, subSummary: '0 blocking', detailsUrl: 'https://github.com/example/demo/runs/777' },
+    ],
   }))
   assert.match(passCard, /devil_ci_merge/)
-  assert.match(passCard, /一键 Squash 合并到主干/)
-  assert.match(passCard, /查看 GitHub Checks 行内报告/)
+  assert.match(passCard, /一键 Squash 合并到 main/)
+  assert.match(passCard, /0a\. Core & Audit/)
+  assert.match(passCard, /1m17s/)
+  assert.match(passCard, /Summary Report/)
+  assert.match(passCard, /Checked Commit/)
+
+  const mergedCard = JSON.stringify(buildResultCard({
+    pr,
+    resolution: { channel: 'agy-gemini', tier: 1, label: '反重力 Gemini Neon High', backend: 'agy', prosecutorEffort: 'high', judgeEffort: 'high' },
+    verdict: { ...verdict, blocking_findings: [] },
+    quotaAfter: quota,
+    commentUrl: 'https://github.com/example/demo/pull/42#issuecomment-1',
+    actionsRunUrl: 'https://github.com/example/demo/actions/runs/999',
+    mergeResult: { merged: true, sha: 'abc1234567', message: 'merged', branchDeleted: true, actor: 'github-app' },
+    mergedAt: '2027-01-02T02:18:42Z',
+  }))
+  assert.match(mergedCard, /Merged into main/)
+  assert.match(mergedCard, /starcloud-devil-ci\[bot\]/)
+  assert.match(mergedCard, /Merge Commit/)
+  assert.doesNotMatch(mergedCard, /devil_ci_merge/)
 
   const mergeCard = JSON.stringify(buildMergeResultCard({
     repo: pr.repo,
@@ -353,6 +458,6 @@ test('buildAnnotationsFromVerdict maps P0/P1 to failure, P2 to warning, P3 to no
     headSha: pr.headSha,
     result: { merged: true, sha: 'abc1234', message: 'merged ok', branchDeleted: true, actor: 'github-app' },
   }))
-  assert.match(mergeCard, /GitHub App Bot/)
-  assert.match(mergeCard, /已合并/)
+  assert.match(mergeCard, /starcloud-devil-ci\[bot\]/)
+  assert.match(mergeCard, /Merged/)
 })

@@ -24,17 +24,26 @@ export type PipelineStage = {
   steps: PipelineStep[]
 }
 
+export type MergeMethod = 'squash' | 'merge' | 'rebase'
+
+export type PipelineMergePolicy = {
+  auto: boolean
+  method: MergeMethod
+  deleteBranch: boolean
+}
+
 export type PipelineDefinition = {
   version: 1
   sourcePath: string
   mode?: DevilMode
   judgeName: string
+  merge?: PipelineMergePolicy
   stages: PipelineStage[]
 }
 
 export type DevilMode = 'nightmare' | 'strict'
 
-export type DevilBackend = 'openai-agent' | 'codex' | 'agy'
+export type DevilBackend = 'openai-agent' | 'gemini-agent' | 'codex' | 'agy'
 
 export type FindingPriority = 0 | 1 | 2 | 3
 
@@ -247,6 +256,8 @@ export type DevilReviewOptions = {
   agyBinary?: string
   apiKey?: string
   apiBaseUrl?: string
+  geminiApiKey?: string
+  geminiApiBaseUrl?: string
   timeoutMs?: number
   maxPathsPerShard?: number
   maxShardsPerLane?: number
