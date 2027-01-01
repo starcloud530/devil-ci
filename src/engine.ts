@@ -3,12 +3,15 @@ import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
 import { runAgyReadOnly } from './agy.ts'
+import { isHybridBuiltin, matchesBuiltinScope } from './builtin-checks.ts'
 import { runCodexReadOnly } from './codex.ts'
 import { sumUsage, type TokenUsage } from './cost.ts'
+import { runHybridDeterministicPrepass } from './deterministic.ts'
 import {
   captureWorkspaceFingerprint,
   fingerprintsEqual,
   prepareReviewWorkspace,
+  runGit,
   sha256Text,
 } from './git.ts'
 import { runOpenAiReadOnlyAgent } from './openai-agent.ts'
@@ -230,6 +233,122 @@ async function invokeReadOnlyReviewer(params: {
   })
 }
 
+async function buildChangeProfileSummary(
+  workspace: Awaited<ReturnType<typeof prepareReviewWorkspace>>,
+): Promise<string> {
+  if (workspace.changedPaths.length === 0) return '（无变更文件）'
+  const stats = new Map<string, { added: number; deleted: number; binary: boolean }>()
+  const numstat = await runGit(
+    workspace.repoPath,
+    ['diff', '--numstat', workspace.mergeBaseSha, workspace.headSha],
+    true,
+  )
+  if (numstat.code === 0 && numstat.stdout) {
+    for (const line of numstat.stdout.split(/\r?\n/)) {
+      if (!line.trim()) continue
+      const parts = line.split('\t')
+      if (parts.length < 3) continue
+      const [addStr, delStr, ...rest] = parts
+      const file = rest.join('\t').trim()
+      if (!file) continue
+      const binary = addStr === '-' || delStr === '-'
+      stats.set(file, {
+        added: binary ? 0 : Number(addStr) || 0,
+        deleted: binary ? 0 : Number(delStr) || 0,
+        binary,
+      })
+    }
+  }
+
+  let codeCount = 0
+  let testCount = 0
+  let docCount = 0
+  let totalAdd = 0
+  let totalDel = 0
+  const testRe = /(?:^|\/)(?:__tests__|tests?|spec)(?:\/|$)|\.(?:test|spec)\.[a-z0-9]+$/i
+
+  for (const p of workspace.changedPaths) {
+    const st = stats.get(p)
+    if (st) {
+      totalAdd += st.added
+      totalDel += st.deleted
+    }
+    if (testRe.test(p)) testCount += 1
+    else if (matchesBuiltinScope(p, 'code')) codeCount += 1
+    else docCount += 1
+  }
+
+  const lines: string[] = [
+    `- 总计：${workspace.changedPaths.length} 个文件（+${totalAdd} / -${totalDel} 行）`,
+    `- 分类分布：源码/配置 ${codeCount} · 测试 ${testCount} · 文档/资源 ${docCount}`,
+  ]
+  const sorted = [...workspace.changedPaths]
+    .map((p) => ({ path: p, st: stats.get(p) }))
+    .sort((a, b) => ((b.st?.added ?? 0) + (b.st?.deleted ?? 0)) - ((a.st?.added ?? 0) + (a.st?.deleted ?? 0)))
+    .slice(0, 20)
+  for (const item of sorted) {
+    const delta = item.st
+      ? (item.st.binary ? 'binary' : `+${item.st.added}/-${item.st.deleted}`)
+      : 'changed'
+    lines.push(`  - \`${item.path}\` (${delta})`)
+  }
+  if (workspace.changedPaths.length > 20) {
+    lines.push(`  - ... 其余 ${workspace.changedPaths.length - 20} 个文件见下方必审路径清单`)
+  }
+  return lines.join('\n')
+}
+
+async function buildCommitTimelineSummary(
+  workspace: Awaited<ReturnType<typeof prepareReviewWorkspace>>,
+): Promise<string> {
+  const res = await runGit(
+    workspace.repoPath,
+    ['log', '--max-count=50', '--format=%h | author=%aI | committer=%cI | %an | %s', '--shortstat', `${workspace.mergeBaseSha}..${workspace.headSha}`],
+    true,
+  )
+  if (res.code !== 0 || !res.stdout.trim()) return '（无独立提交记录）'
+  return res.stdout.trim().slice(0, 8000)
+}
+
+async function buildNearbyDocsSummary(
+  workspace: Awaited<ReturnType<typeof prepareReviewWorkspace>>,
+): Promise<string> {
+  const treeRes = await runGit(
+    workspace.repoPath,
+    ['ls-tree', '-r', '--name-only', workspace.reviewTreeSha],
+    true,
+  )
+  if (treeRes.code !== 0 || !treeRes.stdout.trim()) return '（未能列举仓库文档）'
+  const allFiles = treeRes.stdout.split(/\r?\n/).map((s) => s.trim()).filter(Boolean)
+  const touchedDirs = new Set<string>([''])
+  for (const p of workspace.changedPaths) {
+    const parts = p.split('/')
+    for (let i = 1; i < parts.length; i += 1) {
+      touchedDirs.add(parts.slice(0, i).join('/'))
+    }
+  }
+  const relevantDocs = allFiles.filter((file) => {
+    const lower = file.toLowerCase()
+    if (/(?:^|\/)(?:changelog|changes|history|releases?)(?:\.[^/]+)?$/.test(lower)) return true
+    if (/(?:^|\/)readme(?:\.[^/]+)?$/.test(lower)) return true
+    if (lower.endsWith('.md') || lower.endsWith('.mdx')) {
+      const slashIdx = file.lastIndexOf('/')
+      const dir = slashIdx > 0 ? file.slice(0, slashIdx) : ''
+      if (touchedDirs.has(dir) || lower.startsWith('docs/')) return true
+    }
+    return false
+  })
+  if (relevantDocs.length === 0) return '（仓库未检出 CHANGELOG / README 等阅读性文档）'
+  const changedSet = new Set(workspace.changedPaths)
+  const lines = relevantDocs.slice(0, 80).map((doc) => (
+    `- \`${doc}\`${changedSet.has(doc) ? '（本 PR 已更新）' : '（本 PR 未改动）'}`
+  ))
+  if (relevantDocs.length > 80) {
+    lines.push(`- ... 其余 ${relevantDocs.length - 80} 份文档省略`)
+  }
+  return lines.join('\n')
+}
+
 async function executeShards(
   plan: readonly ReviewTaskShard[],
   workspace: Awaited<ReturnType<typeof prepareReviewWorkspace>>,
@@ -237,10 +356,16 @@ async function executeShards(
   options: DevilReviewOptions,
   workRoot: string,
   evidenceDir: string,
-): Promise<{ records: LaneExecutionRecord[]; errors: string[] }> {
+  extras?: {
+    changeProfileSummary?: string
+    commitTimelineSummary?: string
+    nearbyDocsSummary?: string
+  },
+): Promise<{ records: LaneExecutionRecord[]; errors: string[]; autoAdjudications: JudgeAdjudication[] }> {
   const concurrency = options.concurrency ?? 4
   const beforeFingerprint = await captureWorkspaceFingerprint(workspace.checkoutDir)
   const errors: string[] = []
+  const autoAdjudications: JudgeAdjudication[] = []
   const startedLanes = new Set<ReviewLane>()
   const shardTotalsByLane = new Map<ReviewLane, number>()
   const completedByLane = new Map<ReviewLane, LaneExecutionRecord[]>()
@@ -291,6 +416,87 @@ async function executeShards(
     }
     const laneStarted = Date.now()
     const label = `prosecutor-${shard.lane}-s${shard.shardIndex}`
+    const outJson = join(evidenceDir, `${label}.report.json`)
+
+    // Hybrid Builtin Pre-Pass: fast 0-token deterministic checks (e.g. big files/secrets/large-file P3 warnings)
+    let prepassFindings: Finding[] = []
+    if (isHybridBuiltin(shard.usesBuiltin)) {
+      try {
+        const pre = await runHybridDeterministicPrepass({ shard, workspace })
+        prepassFindings = pre.findings
+        autoAdjudications.push(...pre.autoAdjudications)
+
+        if (pre.shortCircuitAi) {
+          const priorResolutions = shard.priorFindings
+            .filter((prior) => prior.lane === shard.lane)
+            .map((prior) => {
+              const stillPresent = pre.findings.some((f) => f.path === prior.path)
+              return stillPresent
+                ? {
+                  prior_id: prior.id,
+                  status: 'reopened' as const,
+                  evidence: `确定性快检重新扫描 ${prior.path} 仍命中缺陷，旧债未结清。`,
+                }
+                : {
+                  prior_id: prior.id,
+                  status: 'resolved' as const,
+                  evidence: `确定性快检重新扫描 ${prior.path} 未再命中原缺陷。`,
+                }
+            })
+          const detReport = {
+            schema_version: 1 as const,
+            lane: shard.lane,
+            shard_index: shard.shardIndex,
+            rules_sha256: envCtx.rulesSha256,
+            context_sha256: envCtx.contextSha256,
+            reviewed_paths: [...shard.assignedPaths],
+            decision: 'changes_requested' as const,
+            summary: `前置确定性快检命中 ${pre.findings.length} 项阻断缺陷（0 Token，已熔断跳过 AI）`,
+            findings: pre.findings,
+            prior_resolutions: priorResolutions,
+          }
+          await writeFile(outJson, JSON.stringify(detReport, null, 2) + '\n', { encoding: 'utf8', mode: 0o600 })
+          const rec: LaneExecutionRecord = {
+            lane: shard.lane,
+            stepName: shard.stepName,
+            stageId: shard.stageId,
+            shardIndex: shard.shardIndex,
+            status: 'findings',
+            assignedPaths: shard.assignedPaths,
+            reviewedPaths: [...shard.assignedPaths],
+            durationMs: Date.now() - laneStarted,
+            usage: {
+              model: 'deterministic',
+              input_tokens: 0,
+              cached_input_tokens: 0,
+              output_tokens: 0,
+              estimated_cost_usd: 0,
+              pricing_note: 'deterministic zero-AI prepass',
+            },
+            report: detReport,
+          }
+          await recordLaneCompletion(rec)
+          return rec
+        }
+      } catch (err: unknown) {
+        const message = err instanceof Error ? err.message : String(err)
+        errors.push(`${label} (prepass): ${message}`)
+        const rec: LaneExecutionRecord = {
+          lane: shard.lane,
+          stepName: shard.stepName,
+          stageId: shard.stageId,
+          shardIndex: shard.shardIndex,
+          status: 'failed',
+          assignedPaths: shard.assignedPaths,
+          reviewedPaths: [],
+          durationMs: Date.now() - laneStarted,
+          error: message,
+        }
+        await recordLaneCompletion(rec)
+        return rec
+      }
+    }
+
     const prompt = buildProsecutorPrompt({
       shard,
       mode: options.mode,
@@ -302,9 +508,11 @@ async function executeShards(
       contextSha256: envCtx.contextSha256,
       mergedRules: envCtx.mergedRules,
       targetOnlyPaths: workspace.targetOnlyPaths,
+      changeProfileSummary: extras?.changeProfileSummary,
+      commitTimelineSummary: extras?.commitTimelineSummary,
+      nearbyDocsSummary: extras?.nearbyDocsSummary,
       prBackground: options.prBackground,
     })
-    const outJson = join(evidenceDir, `${label}.report.json`)
     try {
       const execResult = await invokeReadOnlyReviewer({
         options,
@@ -330,6 +538,15 @@ async function executeShards(
         rulesSha256: envCtx.rulesSha256,
         contextSha256: envCtx.contextSha256,
       })
+
+      if (prepassFindings.length > 0) {
+        const existingIds = new Set(report.findings.map((f) => f.id))
+        for (const pf of prepassFindings) {
+          if (!existingIds.has(pf.id)) {
+            report.findings.push(pf)
+          }
+        }
+      }
 
       const rec: LaneExecutionRecord = {
         lane: shard.lane,
@@ -369,7 +586,7 @@ async function executeShards(
     errors.push('reviewer_modified_checkout: 审阅结束后工作区指纹发生变化')
   }
 
-  return { records, errors }
+  return { records, errors, autoAdjudications }
 }
 
 /**
@@ -454,6 +671,7 @@ async function runJudgeAndFinalize(params: {
   pipelinePath?: string | null
   failFastStoppedStage?: string | null
   judgeName?: string
+  commitTimelineSummary?: string
   preAdjudications?: ReadonlyMap<string, JudgeAdjudication>
   preJudgeUsages?: readonly TokenUsage[]
 }): Promise<DevilVerdict> {
@@ -514,6 +732,8 @@ async function runJudgeAndFinalize(params: {
       rulesSha256: envCtx.rulesSha256,
       contextSha256: envCtx.contextSha256,
       mergedRules: envCtx.mergedRules,
+      prBackground: options.prBackground,
+      commitTimelineSummary: params.commitTimelineSummary,
       candidates: judgeCandidates,
     })
     const judgeOutJson = join(evidenceDir, 'judge.report.json')
@@ -759,6 +979,12 @@ export async function runDevilReview(options: DevilReviewOptions): Promise<Devil
       loadedPipeline.rawYaml,
       loadedPipeline.stepRulesText,
     )
+    const [changeProfileSummary, commitTimelineSummary, nearbyDocsSummary] = await Promise.all([
+      buildChangeProfileSummary(workspace),
+      buildCommitTimelineSummary(workspace),
+      buildNearbyDocsSummary(workspace),
+    ])
+    const promptExtras = { changeProfileSummary, commitTimelineSummary, nearbyDocsSummary }
     await writeFile(
       join(outputDir, 'context.json'),
       JSON.stringify({ ...envCtx.contextPayload, context_sha256: envCtx.contextSha256 }, null, 2) + '\n',
@@ -779,15 +1005,19 @@ export async function runDevilReview(options: DevilReviewOptions): Promise<Devil
       const orphanPriors = priorFindings.filter((p) => !knownStepIds.has(p.lane))
       let orphanAttached = false
 
+      const hasNonHybridStep = pipeline.stages.some((st) => st.steps.some((sp) => !isHybridBuiltin(sp.uses)))
+
       for (const stage of pipeline.stages) {
         const stageShards: ReviewTaskShard[] = []
         for (const step of stage.steps) {
-          const matchedPaths = filterPathsForStep(workspace.changedPaths, step.paths)
+          const matchedPaths = filterPathsForStep(workspace.changedPaths, step.paths, step.uses)
+          const eligibleForOrphans = !hasNonHybridStep || !isHybridBuiltin(step.uses)
+          const canCarryOrphans = eligibleForOrphans && !orphanAttached && orphanPriors.length > 0
           const stepPriors: PriorFinding[] = [
             ...priorFindings.filter((p) => p.lane === step.id),
-            ...(!orphanAttached && orphanPriors.length > 0 ? orphanPriors : []),
+            ...(canCarryOrphans ? orphanPriors : []),
           ]
-          if (!orphanAttached && orphanPriors.length > 0 && (matchedPaths.length > 0 || stepPriors.length > 0)) {
+          if (canCarryOrphans && (matchedPaths.length > 0 || stepPriors.length > 0)) {
             orphanAttached = true
           }
           if (matchedPaths.length === 0 && stepPriors.length === 0) continue
@@ -873,9 +1103,12 @@ export async function runDevilReview(options: DevilReviewOptions): Promise<Devil
         const { stage, shards } = stagePlans[idx]!
         if (shards.length === 0) continue
 
-        const stageRes = await executeShards(shards, workspace, envCtx, effectiveOptions, workRoot, evidenceDir)
+        const stageRes = await executeShards(shards, workspace, envCtx, effectiveOptions, workRoot, evidenceDir, promptExtras)
         allRecords.push(...stageRes.records)
         allErrors.push(...stageRes.errors)
+        for (const adj of stageRes.autoAdjudications) {
+          preAdjudications.set(adj.finding_id, adj)
+        }
 
         if (stage.failFast) {
           const stageCandidates: Array<{ lane: ReviewLane; finding: Finding }> = []
@@ -889,11 +1122,17 @@ export async function runDevilReview(options: DevilReviewOptions): Promise<Devil
           }
 
           let stageHasBlocking = stageRes.errors.length > 0
-          if (!stageHasBlocking && stageCandidates.length > 0) {
+            || stageCandidates.some((item) => {
+              const adj = preAdjudications.get(item.finding.id)
+              return adj ? evaluateFindingDecision(item, adj, effectiveMode).blocking : false
+            })
+
+          const unjudgedCandidates = stageCandidates.filter((c) => !preAdjudications.has(c.finding.id))
+          if (!stageHasBlocking && unjudgedCandidates.length > 0) {
             if (options.onStageEvent) {
               await Promise.resolve(options.onStageEvent({
                 type: 'judge_start',
-                candidateCount: stageCandidates.length,
+                candidateCount: unjudgedCandidates.length,
                 judgeName: `${pipeline.judgeName} (fail-fast: ${stage.name})`,
               })).catch(() => {})
             }
@@ -905,7 +1144,9 @@ export async function runDevilReview(options: DevilReviewOptions): Promise<Devil
               rulesSha256: envCtx.rulesSha256,
               contextSha256: envCtx.contextSha256,
               mergedRules: envCtx.mergedRules,
-              candidates: stageCandidates,
+              prBackground: effectiveOptions.prBackground,
+              commitTimelineSummary,
+              candidates: unjudgedCandidates,
             })
             const judgeOutJson = join(evidenceDir, `judge-stage-${stage.id}.report.json`)
             try {
@@ -930,7 +1171,7 @@ export async function runDevilReview(options: DevilReviewOptions): Promise<Devil
               const validated = validateJudgeReport(judgeExec.rawJson, {
                 rulesSha256: envCtx.rulesSha256,
                 contextSha256: envCtx.contextSha256,
-                candidateIds: stageCandidates.map((c) => c.finding.id),
+                candidateIds: unjudgedCandidates.map((c) => c.finding.id),
               })
               for (const adj of validated.adjudications) {
                 preAdjudications.set(adj.finding_id, adj)
@@ -995,6 +1236,7 @@ export async function runDevilReview(options: DevilReviewOptions): Promise<Devil
         pipelinePath: pipeline.sourcePath,
         failFastStoppedStage,
         judgeName: pipeline.judgeName,
+        commitTimelineSummary,
         preAdjudications,
         preJudgeUsages,
       })
@@ -1054,7 +1296,7 @@ export async function runDevilReview(options: DevilReviewOptions): Promise<Devil
       return verdict
     }
 
-    const { records, errors } = await executeShards(plan, workspace, envCtx, effectiveOptions, workRoot, evidenceDir)
+    const { records, errors } = await executeShards(plan, workspace, envCtx, effectiveOptions, workRoot, evidenceDir, promptExtras)
     return await runJudgeAndFinalize({
       started,
       outputDir,
@@ -1065,6 +1307,7 @@ export async function runDevilReview(options: DevilReviewOptions): Promise<Devil
       options: effectiveOptions,
       laneRecords: records,
       errors,
+      commitTimelineSummary,
     })
   } finally {
     await workspace.cleanup()

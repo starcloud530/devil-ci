@@ -15,7 +15,42 @@
 5. **疑罪从阻独立二审**：`P0/P1` 必须由法官提供具体源码反证才允许驳回；`insufficient` 或二审失败一律默认阻断；`nightmare` 模式下高置信度 `P2`（>= 0.75）同样阻断。
 6. **无状态跨轮追债**：未结清的阻断项自动编码保存在 PR 评论隐藏块中，下次 push 自动拉回强制逐条核验 `resolved / reopened / regression`。
 
-## 接入任意仓库（支持 `both` / `repo-only` / `devil-only` 三种模式）
+## 引擎内置通用 Check 库（12 项 · 5 关 `fail_fast` 漏斗）
+
+任何仓库都可以通过 `base` 分支锁定的 `.devilci/pipeline.yaml` 一键继承官方 5 关漏斗（每关默认 `fail_fast: true`，越容易不达标的越靠前，前关未过自动跳过后续阶段节省时间与额度）：
+
+```yaml
+version: 1
+extends: builtin:default
+mode: nightmare
+rules: .devilci/rules.md
+# disable:
+#   - code-aesthetics
+```
+
+运行 `node dist/src/cli.js checks` 可查看全部内置检查项：
+
+1. **Stage 1 · 基础交付门禁（`fail_fast: true`）**
+   - `builtin:repo-commit-hygiene`：**仓库提交规范**（大文件、脏/敏感文件、越界符号链接、合并冲突标记先做 0 Token 确定性快检；再结合 `git log` 核查提交时间线合理性）。
+   - `builtin:pr-spec-audit`：**核对 PR 正文**（若有 PR 正文，核查需求实现完整度、代码实现一致性、以及未充分测试时是否给出合理性解释）。
+   - `builtin:docs-audit`：**文档审计**（检查 `CHANGELOG`、根目录与子文件夹 `README.md` 及其他阅读性文档是否随 PR 及时同步更新）。
+2. **Stage 2 · 核心正确性与协议契约（`fail_fast: true`）**
+   - `builtin:bug-resilience-audit`：**代码漏洞审计**（并发竞争、死结/死锁、死循环可能、处理停止/卡死、异常自动恢复；严查高风险常驻定时扫库进程，推荐 **Lazy Recovery 惰性恢复 / Asynchronous Read Repair 异步读修复 / Opportunistic Repair 机会式修复 + Graceful Degradation 优雅降级**；按**阻断校验与容错恢复策略**区分人机边界——面向人输入鼓励 Fail-Fast，自动运行程序与存量读取慎用硬阻断防毒丸连坐，并配齐 5 级恢复/终止矩阵：可重算→异步重建、可重取→延迟重试、有可信旧版→回退旧版本、确认永久丢失→标记缺失隔离推进、涉权限/跨用户/破坏性覆盖→严格阻断）。
+   - `builtin:internal-protocol`：**内向协议**（模块与模块内部通讯、调用契约与参数/状态/错误传递是否通畅且符合预期）。
+   - `builtin:external-protocol`：**外向协议**（对外提供服务的方式是否合理、字段是否规范无歧义与兼容）。
+3. **Stage 3 · 安全与资产红线（`fail_fast: true`）**
+   - `builtin:secrets-virtual-assets`：**敏感信息与虚拟资产保护**（0 Token 确定性新增行密钥扫描并脱敏 + AI 审计敏感信息/隐私泄漏与算力/额度/点数/余额/账单防刷防超扣）。
+   - `builtin:code-net-security`：**代码安全与网络安全**（注入、越权与多租户隔离、SSRF/XSS/CSRF、不安全传输、CI 权限与暴露面）。
+4. **Stage 4 · 性能、第三方与复杂度（`fail_fast: true`，严禁虚空索敌）**
+   - `builtin:third-party-perf`：**第三方调用性能与冗余**（重复调用、可并行/批处理/缓存却冗余串行、无超时与重试风暴）。
+   - `builtin:io-complexity`：**IO 型代码空间与时间复杂度**（真实极端场景下的全量读入 OOM、N+1 IO、缺流式/分页/背压）。
+   - `builtin:compute-complexity`：**计算型代码空间与时间复杂度**（真实极端数据规模下的算法退化与内存爆炸，不对小集合虚空索敌）。
+5. **Stage 5 · 工程质感收口（`fail_fast: true`）**
+   - `builtin:code-aesthetics`：**代码美学**（>500 行超大源码文件自动发 **P3 非阻塞警告**；审查语言地道特性与生态惯用法如 Go `interface`/`channel`/`goroutine`、Python `asyncio` `CancelledError`/`Event`/`TaskGroup`；更优架构模式如队列-消费者/发布-订阅/异步/令牌桶限流；反对平铺巨型函数而提倡入口函数串联单一职责阶段函数保持上层类型稳定；反硬编码）。
+6. **终审门禁**
+   - `builtin:judge`：**独立二审法官**（同时读取源码、PR 正文与 `git log` 提交时间线做白盒反证，疑罪从阻，P3 仅作非阻塞警告）。
+
+## 接入任意仓库（支持 `both` / `feishu-approval` / `repo-only` / `devil-only` 四种模式）
 
 1. 在目标仓库 `Settings → Secrets and variables → Actions` 配置 Secret `OPENAI_API_KEY`。
 2. （可选）在同一页面的 **Variables** 里添加 `CI_RUN_MODE` 随时切换执行模式（改变量无需改代码，缺省 `both`）：

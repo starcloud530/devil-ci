@@ -1,90 +1,38 @@
+import {
+  BUILTIN_CHECKS_CATALOG,
+  filterPathsByBuiltinScope,
+  getBuiltinPresetPipeline,
+  isBuiltinCheckId,
+  isBuiltinPresetId,
+  isHybridBuiltin,
+  listBuiltinChecks,
+  resolveBuiltinCheck,
+  type BuiltinCheckId,
+  type BuiltinCheckKind,
+  type BuiltinCheckSpec,
+  type BuiltinPresetId,
+  type BuiltinScopeKind,
+} from './builtin-checks.ts'
 import { assertSafeRelativePath, readFileAtCommit } from './git.ts'
 import type { DevilMode, PipelineDefinition, PipelineStage, PipelineStep } from './types.ts'
 
-export type BuiltinCheckId =
-  | 'builtin:security-secrets'
-  | 'builtin:correctness'
-  | 'builtin:test-audit'
-  | 'builtin:contract-fact'
-  | 'builtin:cost-perf'
-  | 'builtin:judge'
-
-export type BuiltinCheckSpec = {
-  id: BuiltinCheckId
-  defaultName: string
-  title: string
-  focus: string[]
+export {
+  BUILTIN_CHECKS_CATALOG,
+  filterPathsByBuiltinScope,
+  getBuiltinPresetPipeline,
+  isBuiltinCheckId,
+  isBuiltinPresetId,
+  isHybridBuiltin,
+  listBuiltinChecks,
+  resolveBuiltinCheck,
+  type BuiltinCheckId,
+  type BuiltinCheckKind,
+  type BuiltinCheckSpec,
+  type BuiltinPresetId,
+  type BuiltinScopeKind,
 }
 
-export const BUILTIN_CHECKS: Record<BuiltinCheckId, BuiltinCheckSpec> = {
-  'builtin:security-secrets': {
-    id: 'builtin:security-secrets',
-    defaultName: 'Security & Secrets',
-    title: '通用安全与凭据隔离魔鬼检察官（Security & Isolation Prosecutor）',
-    focus: [
-      '严查越权与多租户隔离失效：是否缺失主体/租户归属校验、跨租户缓存/会话/文件串读、路径遍历或符号链接逃逸。',
-      '严查注入与 SSRF：命令注入、SQL 拼接、未校验的内网/回环 URL、动态代码执行（eval/new Function）、HTML/XSS 逃逸。',
-      '严查密钥与敏感数据泄漏：API Key、连接串、Cookie、Token、内部堆栈或宿主机绝对路径是否可能写入日志、错误响应、前端回显或持久化快照。',
-      '严查 CI/供应链最小权限：workflow 权限是否过度授予、接收密钥的外部 Action/Workflow 是否未锁定不可变 commit SHA。',
-    ],
-  },
-  'builtin:correctness': {
-    id: 'builtin:correctness',
-    defaultName: 'Correctness & Recovery',
-    title: '逻辑、并发与恢复魔鬼检察官（Correctness & Recovery Prosecutor）',
-    focus: [
-      '逐行核验控制流、状态机转换、空值/边界输入、数值溢出、类型收窄假设与异常路径。',
-      '重点挖掘并发竞态（Lost Update、TOCTOU、共享可变 Map/缓存交叉修改、重复请求幂等失效）。',
-      '核查崩溃/断网/超时/AbortSignal 中断后的状态一致性、清理逻辑与重启恢复行为。',
-      '结合 target_only_paths 核查合并到 base 主干后是否产生隐蔽语义冲突或行为漂移。',
-      '核查错误处理是否吞异常、掩盖真实根因、返回错误状态码或遗留半成品状态。',
-    ],
-  },
-  'builtin:test-audit': {
-    id: 'builtin:test-audit',
-    defaultName: 'Test Audit',
-    title: '测试打假魔鬼检察官（Test Integrity & Coverage Prosecutor）',
-    focus: [
-      '严禁因为现有单测全绿就相信改动正确——主动质疑测试是否真正验证了行为边界。',
-      '专抓“假测试”：过度 mock 把真正要测的业务逻辑绕过去、断言过弱（只测不抛错或只测字段存在）、或为了凑绿灯把旧断言改松/删掉。',
-      '对每个核心业务改动，核对是否缺少关键负面用例（失败分支、并发冲突、非法输入、边界值、权限拒绝）。',
-      '若 PR 改动了非平凡运行时逻辑却完全未新增/更新对应回归测试，直接报 P1 并写明 missing_test。',
-    ],
-  },
-  'builtin:contract-fact': {
-    id: 'builtin:contract-fact',
-    defaultName: 'Contract & Fact Audit',
-    title: '契约、兼容性与事实一致性魔鬼检察官（Contract & Fact Audit Prosecutor）',
-    focus: [
-      '逐条核对 PR 标题/描述、变更涉及的 docs/README/Schema/类型声明与代码真实实现是否一致。',
-      '严抓“货不对板”：文档或 PR 宣称已支持/已限制/已兜底但代码未落地，或代码改了对外行为/错误码/字段语义却未同步文档。',
-      '检查向后兼容性：是否静默删除/重命名字段、收紧入参导致旧客户端/旧配置/滚动发布混跑期失败。',
-      '检查模块依赖边界是否违规反向引用或破坏架构分层。',
-    ],
-  },
-  'builtin:cost-perf': {
-    id: 'builtin:cost-perf',
-    defaultName: 'Cost & Performance',
-    title: '性能与成本护栏魔鬼检察官（Cost & Performance Prosecutor）',
-    focus: [
-      '严查无界增长的全局 Map/数组/内存缓存、缺少上限与安全逐出策略导致 OOM。',
-      '严查循环内 N+1 I/O、缺少超时与取消传播的外部 HTTP/DB/RPC/LLM 调用。',
-      '严查破坏 LLM Prompt Cache 稳定前缀、无界重试循环、缺失费用/步数封顶导致的成本炸弹。',
-    ],
-  },
-  'builtin:judge': {
-    id: 'builtin:judge',
-    defaultName: 'Judge & Gate',
-    title: '独立二审法官（Adjudicator）',
-    focus: [],
-  },
-}
-
-const VALID_BUILTIN_SET = new Set<string>(Object.keys(BUILTIN_CHECKS))
-
-export function isBuiltinCheckId(value: string | undefined): value is BuiltinCheckId {
-  return typeof value === 'string' && VALID_BUILTIN_SET.has(value)
-}
+export const BUILTIN_CHECKS: Record<BuiltinCheckId, BuiltinCheckSpec> = BUILTIN_CHECKS_CATALOG
 
 function unquote(val: string): string {
   const t = val.trim()
@@ -108,17 +56,32 @@ function stripInlineComment(line: string): string {
   return line
 }
 
+function parseInlineList(rawVal: string): string[] {
+  if (rawVal.startsWith('[') && rawVal.endsWith(']')) {
+    return rawVal
+      .slice(1, -1)
+      .split(',')
+      .map((item) => unquote(item))
+      .filter(Boolean)
+  }
+  const single = unquote(rawVal)
+  return single ? [single] : []
+}
+
 /**
- * Zero-dependency parser for `.devilci/pipeline.yaml` (declarative stages & steps).
+ * Zero-dependency parser for `.devilci/pipeline.yaml` (declarative stages, steps, extends: builtin:default & disable).
  */
 export function parsePipelineYaml(yamlText: string, sourcePath: string): PipelineDefinition {
   const lines = yamlText.split(/\r?\n/)
   let version = 1
   let mode: DevilMode | undefined
-  let judgeName = 'Judge & Gate'
+  let judgeName: string | undefined
+  let extendsPreset: BuiltinPresetId | undefined
+  const disabledStepIds = new Set<string>()
+  const globalRulesPaths: string[] = []
   const stages: PipelineStage[] = []
 
-  let inStages = false
+  let topListSection: 'stages' | 'disable' | 'rules' | null = null
   let currentStage: PipelineStage | null = null
   let currentStep: PipelineStep | null = null
   let activeListField: 'focus' | 'paths' | 'rules' | null = null
@@ -132,10 +95,18 @@ export function parsePipelineYaml(yamlText: string, sourcePath: string): Pipelin
     if (indent === 0) {
       activeListField = null
       if (trimmed === 'stages:') {
-        inStages = true
+        topListSection = 'stages'
         continue
       }
-      inStages = false
+      if (trimmed === 'disable:') {
+        topListSection = 'disable'
+        continue
+      }
+      if (trimmed === 'rules:') {
+        topListSection = 'rules'
+        continue
+      }
+      topListSection = null
       const m = /^([a-zA-Z0-9_-]+):\s*(.*)$/.exec(trimmed)
       if (!m) continue
       const [, key, rawVal] = m
@@ -146,11 +117,32 @@ export function parsePipelineYaml(yamlText: string, sourcePath: string): Pipelin
         if (val === 'nightmare' || val === 'strict') mode = val
       } else if (key === 'judge_name' && val) {
         judgeName = val
+      } else if (key === 'extends' && val) {
+        if (!isBuiltinPresetId(val)) {
+          throw new Error(`pipeline_invalid (${sourcePath}): 未知预设 "${val}"（支持 builtin:default）`)
+        }
+        extendsPreset = val
+      } else if (key === 'disable' && rawVal!.trim()) {
+        for (const item of parseInlineList(rawVal!.trim())) disabledStepIds.add(item)
+      } else if (key === 'rules' && rawVal!.trim()) {
+        for (const item of parseInlineList(rawVal!.trim())) globalRulesPaths.push(assertSafeRelativePath(item))
       }
       continue
     }
 
-    if (!inStages) continue
+    if (topListSection === 'disable' && trimmed.startsWith('- ')) {
+      const id = unquote(trimmed.slice(2))
+      if (id) disabledStepIds.add(id)
+      continue
+    }
+
+    if (topListSection === 'rules' && trimmed.startsWith('- ')) {
+      const r = unquote(trimmed.slice(2))
+      if (r) globalRulesPaths.push(assertSafeRelativePath(r))
+      continue
+    }
+
+    if (topListSection !== 'stages') continue
 
     // Stage item: `  - id: ...`
     if (indent === 2 && trimmed.startsWith('- ')) {
@@ -236,24 +228,64 @@ export function parsePipelineYaml(yamlText: string, sourcePath: string): Pipelin
     throw new Error(`pipeline_invalid (${sourcePath}): version 必须为 1，实际为 ${version}`)
   }
 
-  const seenStepIds = new Set<string>()
-  const normalizedStages: PipelineStage[] = []
-  for (let i = 0; i < stages.length; i += 1) {
-    const st = stages[i]!
-    const stId = st.id || `stage-${i + 1}`
-    const stName = st.name || stId
+  let mergedRawStages: PipelineStage[] = []
+  let resolvedJudgeName = judgeName ?? '6. Judge & Gate'
+  if (extendsPreset) {
+    const presetDef = getBuiltinPresetPipeline(extendsPreset, mode)
+    if (!judgeName) resolvedJudgeName = presetDef.judgeName
+    mergedRawStages = presetDef.stages.map((st) => ({
+      ...st,
+      steps: st.steps
+        .filter((sp) => !disabledStepIds.has(sp.id))
+        .map((sp) => ({
+          ...sp,
+          rulesPaths: [...new Set([...sp.rulesPaths, ...globalRulesPaths])],
+          focus: [...sp.focus],
+          paths: [...sp.paths],
+        })),
+    }))
+  }
+
+  const rawStagesToNormalize: PipelineStage[] = [...mergedRawStages]
+  for (const st of stages) {
     if (st.isJudge || (st.steps.length === 1 && st.steps[0]?.uses === 'builtin:judge')) {
-      judgeName = st.steps[0]?.name || stName
+      resolvedJudgeName = st.steps[0]?.name || st.name || resolvedJudgeName
       continue
     }
+    const existingIdx = st.id ? rawStagesToNormalize.findIndex((x) => x.id === st.id) : -1
+    if (existingIdx >= 0 && extendsPreset) {
+      const existing = rawStagesToNormalize[existingIdx]!
+      const overrideById = new Map(st.steps.map((sp) => [sp.id, sp]))
+      const combinedSteps = existing.steps.map((sp) => overrideById.get(sp.id) ?? sp)
+      for (const sp of st.steps) {
+        if (!existing.steps.some((e) => e.id === sp.id)) combinedSteps.push(sp)
+      }
+      rawStagesToNormalize[existingIdx] = {
+        ...existing,
+        name: st.name || existing.name,
+        failFast: st.failFast || existing.failFast,
+        steps: combinedSteps,
+      }
+    } else {
+      rawStagesToNormalize.push(st)
+    }
+  }
+
+  const seenStepIds = new Set<string>()
+  const normalizedStages: PipelineStage[] = []
+  for (let i = 0; i < rawStagesToNormalize.length; i += 1) {
+    const st = rawStagesToNormalize[i]!
+    const stId = st.id || `stage-${i + 1}`
+    const stName = st.name || stId
     const steps: PipelineStep[] = []
     for (let j = 0; j < st.steps.length; j += 1) {
       const sp = st.steps[j]!
       if (sp.uses === 'builtin:judge') {
-        judgeName = sp.name || stName
+        resolvedJudgeName = sp.name || stName
         continue
       }
       const spId = sp.id || `${stId}-step-${j + 1}`
+      if (disabledStepIds.has(spId)) continue
       if (!/^[a-zA-Z0-9._-]+$/.test(spId)) {
         throw new Error(`pipeline_invalid (${sourcePath}): 非法 step id "${spId}"`)
       }
@@ -261,15 +293,16 @@ export function parsePipelineYaml(yamlText: string, sourcePath: string): Pipelin
         throw new Error(`pipeline_invalid (${sourcePath}): 重复的 step id "${spId}"`)
       }
       seenStepIds.add(spId)
-      if (sp.uses && !isBuiltinCheckId(sp.uses)) {
+      const builtinSpec = sp.uses ? resolveBuiltinCheck(sp.uses) : undefined
+      if (sp.uses && !builtinSpec) {
         throw new Error(`pipeline_invalid (${sourcePath}): 未知内置检查 "${sp.uses}"`)
       }
-      const builtinSpec = sp.uses && isBuiltinCheckId(sp.uses) ? BUILTIN_CHECKS[sp.uses] : undefined
       const name = sp.name || builtinSpec?.defaultName || spId
-      if (!builtinSpec && sp.focus.length === 0 && sp.rulesPaths.length === 0) {
+      const rulesPaths = [...new Set([...sp.rulesPaths, ...globalRulesPaths])]
+      if (!builtinSpec && sp.focus.length === 0 && rulesPaths.length === 0) {
         throw new Error(`pipeline_invalid (${sourcePath}): step "${spId}" 必须指定 uses、rules 或 focus 之一`)
       }
-      steps.push({ ...sp, id: spId, name })
+      steps.push({ ...sp, id: spId, name, rulesPaths })
     }
     if (steps.length > 0) {
       normalizedStages.push({
@@ -289,7 +322,7 @@ export function parsePipelineYaml(yamlText: string, sourcePath: string): Pipelin
     version: 1,
     sourcePath,
     mode,
-    judgeName,
+    judgeName: resolvedJudgeName,
     stages: normalizedStages,
   }
 }
@@ -308,22 +341,12 @@ function applyStepField(step: PipelineStep, key: string, rawVal: string): void {
   else if (key === 'model') step.model = val
   else if (key === 'effort') step.effort = val
   else if (key === 'rules' && val) {
-    if (rawVal.startsWith('[') && rawVal.endsWith(']')) {
-      for (const item of rawVal.slice(1, -1).split(',')) {
-        const cleaned = unquote(item)
-        if (cleaned) step.rulesPaths.push(assertSafeRelativePath(cleaned))
-      }
-    } else {
-      step.rulesPaths.push(assertSafeRelativePath(val))
+    for (const item of parseInlineList(rawVal)) {
+      step.rulesPaths.push(assertSafeRelativePath(item))
     }
   } else if (key === 'paths' && val) {
-    if (rawVal.startsWith('[') && rawVal.endsWith(']')) {
-      for (const item of rawVal.slice(1, -1).split(',')) {
-        const cleaned = unquote(item)
-        if (cleaned) step.paths.push(cleaned)
-      }
-    } else {
-      step.paths.push(val)
+    for (const item of parseInlineList(rawVal)) {
+      step.paths.push(item)
     }
   }
 }
@@ -338,10 +361,16 @@ function globToRegExp(pattern: string): RegExp {
   return new RegExp(`^${escaped}$`)
 }
 
-export function filterPathsForStep(changedPaths: readonly string[], patterns: readonly string[]): string[] {
-  if (!patterns || patterns.length === 0) return [...changedPaths]
-  const regexes = patterns.map((p) => globToRegExp(p.trim().replace(/^\.\//, '')))
-  return changedPaths.filter((file) => regexes.some((re) => re.test(file)))
+export function filterPathsForStep(
+  changedPaths: readonly string[],
+  patterns: readonly string[],
+  usesBuiltin?: string,
+): string[] {
+  if (patterns && patterns.length > 0) {
+    const regexes = patterns.map((p) => globToRegExp(p.trim().replace(/^\.\//, '')))
+    return changedPaths.filter((file) => regexes.some((re) => re.test(file)))
+  }
+  return filterPathsByBuiltinScope(changedPaths, usesBuiltin)
 }
 
 export async function loadBaseLockedPipeline(params: {
