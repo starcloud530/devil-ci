@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict'
+import { createServer } from 'node:http'
 import { chmod, mkdtemp, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -12,6 +13,7 @@ import {
   buildRunningCard,
   buildSkippedCard,
 } from '../src/feishu-cards.ts'
+import { runGeminiReadOnlyAgent } from '../src/gemini-agent.ts'
 import {
   chooseBestFreeChannel,
   chooseRecommendedChannel,
@@ -56,28 +58,43 @@ test('parseAgyUsageJson and chooseRecommendedChannel pick highest remaining quot
   assert.equal(parsed.claude?.fiveHourPct, 60)
   assert.equal(parsed.claude?.minPct, 60)
 
+  // Strict 5-tier priority waterfall:
+  // #1 agy-gemini (even if Claude has higher remaining %!)
   const rec1 = chooseRecommendedChannel({
-    agyGemini: parsed.gemini,
+    agyGemini: { name: 'Gemini Models', fiveHourPct: 50, weeklyPct: 50, minPct: 50 },
+    agyClaude: { name: 'Claude and GPT models', fiveHourPct: 100, weeklyPct: 100, minPct: 100 },
+    codexReady: true,
+    codexRateLimitedRecently: false,
+    openaiApiConfigured: true,
+    geminiApiConfigured: true,
+  })
+  assert.equal(rec1.channel, 'agy-gemini')
+
+  // When #1 agy-gemini < 10%, falls to #2 agy-claude
+  const lowGroup = { name: 'Low', fiveHourPct: 5, weeklyPct: 5, minPct: 5 }
+  const rec1b = chooseRecommendedChannel({
+    agyGemini: lowGroup,
     agyClaude: parsed.claude,
     codexReady: true,
     codexRateLimitedRecently: false,
     openaiApiConfigured: true,
+    geminiApiConfigured: true,
   })
-  assert.equal(rec1.channel, 'agy-gemini')
+  assert.equal(rec1b.channel, 'agy-claude')
 
-  // When Antigravity is depleted, falls back to local Codex if ready and not rate-limited.
-  const lowGroup = { name: 'Low', fiveHourPct: 5, weeklyPct: 5, minPct: 5 }
+  // When #1 and #2 < 10%, falls to #3 codex-local if ready and not rate-limited
   const rec2 = chooseRecommendedChannel({
     agyGemini: lowGroup,
     agyClaude: lowGroup,
     codexReady: true,
     codexRateLimitedRecently: false,
     openaiApiConfigured: true,
+    geminiApiConfigured: true,
   })
   assert.equal(rec2.channel, 'codex-local')
 
-  // When Antigravity is 0% and Codex was recently rate-limited, falls back to OpenAI API for `auto`,
-  // but `chooseBestFreeChannel` MUST return null (never silently spend paid OpenAI API).
+  // When #1-#3 are all exhausted, `chooseBestFreeChannel` MUST return null (never silently spend paid API),
+  // while `chooseRecommendedChannel` falls to #4 openai-api -> #5 gemini-api.
   const zeroGroup = { name: 'Zero', fiveHourPct: 0, weeklyPct: 0, minPct: 0 }
   const rec3 = chooseRecommendedChannel({
     agyGemini: zeroGroup,
@@ -85,8 +102,19 @@ test('parseAgyUsageJson and chooseRecommendedChannel pick highest remaining quot
     codexReady: true,
     codexRateLimitedRecently: true,
     openaiApiConfigured: true,
+    geminiApiConfigured: true,
   })
   assert.equal(rec3.channel, 'openai-api')
+
+  const rec4 = chooseRecommendedChannel({
+    agyGemini: zeroGroup,
+    agyClaude: zeroGroup,
+    codexReady: true,
+    codexRateLimitedRecently: true,
+    openaiApiConfigured: false,
+    geminiApiConfigured: true,
+  })
+  assert.equal(rec4.channel, 'gemini-api')
 
   const freeDepleted = chooseBestFreeChannel({
     agyGemini: zeroGroup,
@@ -105,6 +133,10 @@ test('estimateCostUsd supports GPT-6, DeepSeek V4 Flash, and Kimi K3.2 Flash', (
   const ds = estimateCostUsd('deepseek/deepseek-v4.1-flash', 1_000_000, 800_000, 100_000)
   // 0.2M * $0.30 + 0.8M * $0.006 + 0.1M * $1.20 = $0.06 + $0.0048 + $0.12 = $0.1848
   assert.equal(ds.cost, 0.1848)
+
+  const neon = estimateCostUsd('gemini-4-neon', 1_000_000, 500_000, 100_000)
+  // 0.5M * $3.00 + 0.5M * $0.15 + 0.1M * $15.00 = $1.50 + $0.075 + $1.50 = $3.075
+  assert.equal(neon.cost, 3.075)
 })
 
 test('Feishu Card 2.0 builders produce valid schema 2.0 cards with callback behaviors', () => {
@@ -127,14 +159,43 @@ test('Feishu Card 2.0 builders produce valid schema 2.0 cards with callback beha
     openaiApiConfigured: true,
     openaiMonthlyBudgetUsd: 200,
     openaiMonthlyEstimatedUsd: 1.37,
-    recommended: 'agy-claude',
-    recommendedReason: '反重力 Claude/GPT 剩余 100%（最充裕）',
-    recommendedFree: 'agy-claude',
-    recommendedFreeReason: '反重力 Claude/GPT 剩余 100%（最充裕）',
+    geminiApiConfigured: true,
+    geminiMonthlyEstimatedUsd: 0.5,
+    recommended: 'agy-gemini',
+    recommendedReason: '#1 反重力 Gemini Neon High 剩余 95%（按优先级首选）',
+    recommendedFree: 'agy-gemini',
+    recommendedFreeReason: '#1 反重力 Gemini Neon High 剩余 95%（按优先级首选）',
   }
 
-  // auto-free picks the best free channel and rejects when no free channel is available
-  assert.equal(resolveChannelConfig('auto-free', snapshot).channel, 'agy-claude')
+  // Verify exact 5-tier model resolution
+  const t1 = resolveChannelConfig('agy-gemini', snapshot)
+  assert.equal(t1.tier, 1)
+  assert.equal(t1.prosecutorModel, 'gemini-4-neon-high')
+  assert.equal(t1.judgeModel, 'gemini-4-neon-high')
+
+  const t2 = resolveChannelConfig('agy-claude', snapshot)
+  assert.equal(t2.tier, 2)
+  assert.equal(t2.prosecutorModel, 'claude-sonnet-5-5-high')
+  assert.equal(t2.judgeModel, 'claude-opus-5-5-high')
+
+  const t3 = resolveChannelConfig('codex-local', snapshot)
+  assert.equal(t3.tier, 3)
+  assert.equal(t3.prosecutorModel, 'gpt-6.3-astra')
+  assert.equal(t3.prosecutorEffort, 'high')
+
+  const t4 = resolveChannelConfig('openai-api', snapshot)
+  assert.equal(t4.tier, 4)
+  assert.equal(t4.prosecutorModel, 'gpt-6.2-sol')
+  assert.equal(t4.prosecutorEffort, 'high')
+
+  const t5 = resolveChannelConfig('gemini-api', snapshot)
+  assert.equal(t5.tier, 5)
+  assert.equal(t5.backend, 'gemini-agent')
+  assert.equal(t5.prosecutorModel, 'gemini-4-neon')
+  assert.equal(t5.prosecutorEffort, 'high')
+
+  // auto-free picks #1 and rejects when no free channel is available
+  assert.equal(resolveChannelConfig('auto-free', snapshot).channel, 'agy-gemini')
   assert.throws(
     () => resolveChannelConfig('auto-free', {
       ...snapshot,
@@ -167,8 +228,8 @@ test('Feishu Card 2.0 builders produce valid schema 2.0 cards with callback beha
   assert.match(serialized, /"choice":"agy-claude"/)
   assert.match(serialized, /"choice":"codex-local"/)
   assert.match(serialized, /"choice":"openai-api"/)
+  assert.match(serialized, /"choice":"gemini-api"/)
   assert.match(serialized, /"choice":"skip"/)
-  assert.match(serialized, /\$1\.37/)
   assert.match(serialized, /\$198\.6/)
   assert.match(serialized, /Codex PRO/)
   assert.match(serialized, /周余 \*\*20%\*\*/)
@@ -177,7 +238,7 @@ test('Feishu Card 2.0 builders produce valid schema 2.0 cards with callback beha
     repo: pr.repo,
     prNumber: pr.number,
     headSha: pr.headSha,
-    channelLabel: '反重力 Claude/GPT',
+    channelLabel: '反重力 Gemini Neon High',
     approverId: 'ou_test',
   })
   assert.equal(running.schema, '2.0')
@@ -187,7 +248,7 @@ test('Feishu Card 2.0 builders produce valid schema 2.0 cards with callback beha
 
   const resolved = resolveChannelConfig('auto', snapshot)
   assert.equal(resolved.backend, 'agy')
-  assert.equal(resolved.channel, 'agy-claude')
+  assert.equal(resolved.channel, 'agy-gemini')
 
   const resultCard = buildResultCard({
     pr,
@@ -225,7 +286,8 @@ test('Feishu Card 2.0 builders produce valid schema 2.0 cards with callback beha
     commentUrl: 'https://github.com/example/demo-repo/pull/171#issuecomment-1',
   })
   assert.equal(resultCard.schema, '2.0')
-  assert.match(JSON.stringify(resultCard), /审阅放行/)
+  assert.match(JSON.stringify(resultCard), /Checks Passed/)
+  assert.match(JSON.stringify(resultCard), /反重力 Gemini Neon High/)
 })
 
 test('runAgyReadOnly omits --effort for effort-suffixed models, retries on --effort unsupported, and captures $0 usage', async () => {
@@ -362,12 +424,96 @@ test('recordChannelRun persists daily counts and monthly OpenAI spend', async ()
     await recordChannelRun({ channel: 'codex-local', rateLimited: true, ledgerPath, now })
     await recordChannelRun({ channel: 'openai-api', estimatedCostUsd: 0.45, ledgerPath, now })
     await recordChannelRun({ channel: 'openai-api', estimatedCostUsd: 0.55, ledgerPath, now })
+    await recordChannelRun({ channel: 'gemini-api', estimatedCostUsd: 0.25, ledgerPath, now })
     const ledger = await readQuotaLedger(ledgerPath)
     assert.equal(ledger.daily['2026-12-31']?.codexLocalRuns, 1)
     assert.ok(ledger.daily['2026-12-31']?.codexLastRateLimitedAt)
     assert.equal(ledger.daily['2026-12-31']?.openaiApiRuns, 2)
+    assert.equal(ledger.daily['2026-12-31']?.geminiApiRuns, 1)
     assert.equal(ledger.monthlyOpenAiEstimatedUsd['2026-12'], 1)
+    assert.equal(ledger.monthlyGeminiEstimatedUsd?.['2026-12'], 0.25)
   } finally {
+    await rm(dir, { recursive: true, force: true })
+  }
+})
+
+test('runGeminiReadOnlyAgent executes multi-turn read-only tools, preserves thoughtSignature, and computes Neon pricing', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'devil-ci-gemini-agent-'))
+  let turnCount = 0
+  let sawThoughtSignatureInTurn2 = false
+  let sawThinkingLevelHigh = false
+  const server = createServer(async (req, res) => {
+    const chunks: Buffer[] = []
+    for await (const chunk of req) chunks.push(chunk as Buffer)
+    const body = JSON.parse(Buffer.concat(chunks).toString('utf8')) as {
+      contents?: Array<{ role: string; parts: Array<{ thoughtSignature?: string; functionResponse?: { response?: { result?: string } } }> }>
+      generationConfig?: { thinkingConfig?: { thinkingLevel?: string } }
+    }
+    assert.equal(req.headers['x-goog-api-key'], 'test-gemini-key')
+    if (body.generationConfig?.thinkingConfig?.thinkingLevel === 'HIGH') sawThinkingLevelHigh = true
+    turnCount += 1
+    res.setHeader('Content-Type', 'application/json')
+    if (turnCount === 1) {
+      res.end(JSON.stringify({
+        candidates: [{
+          content: {
+            role: 'model',
+            parts: [{
+              thoughtSignature: 'sig-turn-1',
+              functionCall: { name: 'read_file', args: { path: 'hello.txt', start_line: 1, end_line: 10 } },
+            }],
+          },
+          finishReason: 'STOP',
+        }],
+        usageMetadata: { promptTokenCount: 1000, cachedContentTokenCount: 200, candidatesTokenCount: 50, thoughtsTokenCount: 150 },
+      }))
+      return
+    }
+    const serialized = JSON.stringify(body.contents ?? [])
+    if (serialized.includes('sig-turn-1') && serialized.includes('hello from repo')) {
+      sawThoughtSignatureInTurn2 = true
+    }
+    res.end(JSON.stringify({
+      candidates: [{
+        content: {
+          role: 'model',
+          parts: [{ text: JSON.stringify({ ok: true, reviewed: 'hello.txt' }) }],
+        },
+        finishReason: 'STOP',
+      }],
+      usageMetadata: { promptTokenCount: 2000, cachedContentTokenCount: 1000, candidatesTokenCount: 100, thoughtsTokenCount: 100 },
+    }))
+  })
+  await new Promise<void>((r) => server.listen(0, '127.0.0.1', () => r()))
+  const addr = server.address() as { port: number }
+  try {
+    await writeFile(join(dir, 'hello.txt'), 'hello from repo\n', 'utf8')
+    const schemaPath = join(dir, 'schema.json')
+    await writeFile(schemaPath, JSON.stringify({ type: 'object', properties: { ok: { type: 'boolean' } } }), 'utf8')
+    const outPath = join(dir, 'out.json')
+    const res = await runGeminiReadOnlyAgent({
+      checkoutDir: dir,
+      workDir: join(dir, 'work'),
+      schemaPath,
+      outputJsonPath: outPath,
+      prompt: 'Inspect hello.txt',
+      model: 'gemini-4-neon',
+      thinkingLevel: 'high',
+      apiKey: 'test-gemini-key',
+      apiBaseUrl: `http://127.0.0.1:${addr.port}/v1beta`,
+      timeoutMs: 15_000,
+      label: 'test-gemini',
+    })
+    assert.deepEqual(res.rawJson, { ok: true, reviewed: 'hello.txt' })
+    assert.equal(turnCount, 2)
+    assert.equal(sawThinkingLevelHigh, true)
+    assert.equal(sawThoughtSignatureInTurn2, true)
+    assert.equal(res.usage.input_tokens, 3000)
+    assert.equal(res.usage.cached_input_tokens, 1200)
+    assert.equal(res.usage.output_tokens, 400)
+    assert.ok((res.usage.estimated_cost_usd ?? 0) > 0)
+  } finally {
+    await new Promise<void>((r) => server.close(() => r()))
     await rm(dir, { recursive: true, force: true })
   }
 })

@@ -179,7 +179,7 @@ function parseCardPayload(rawActionValue: unknown): ApprovalActionPayload | Merg
     }
   }
   if (rec.kind !== 'devil_ci_approval') return null
-  const validChoices = new Set(['auto', 'auto-free', 'agy-gemini', 'agy-claude', 'codex-local', 'openai-api', 'skip'])
+  const validChoices = new Set(['auto', 'auto-free', 'agy-gemini', 'agy-claude', 'codex-local', 'openai-api', 'gemini-api', 'skip'])
   if (typeof rec.choice !== 'string' || !validChoices.has(rec.choice)) return null
   return {
     kind: 'devil_ci_approval',
@@ -221,8 +221,13 @@ export async function runFeishuBridge(options: FeishuBridgeOptions): Promise<voi
       card: buildRunningCard({
         repo: pr.repo,
         prNumber: pr.number,
+        prTitle: pr.title,
+        prAuthor: pr.author,
+        headRefName: pr.headRefName,
+        baseRefName: pr.baseRefName,
         headSha: pr.headSha,
         channelLabel,
+        channelTier: freeChannel === 'agy-gemini' ? 1 : freeChannel === 'agy-claude' ? 2 : 3,
         autoDispatched: true,
         quotaReason: quota.recommendedFreeReason,
         mergePolicy,
@@ -254,7 +259,12 @@ export async function runFeishuBridge(options: FeishuBridgeOptions): Promise<voi
           quotaAfter: result.quotaAfter,
           commentUrl: result.commentUrl,
           checkRunUrl: result.checkRunUrl,
+          actionsRunUrl: result.actionsRunUrl,
+          mergePolicy: result.mergePolicy,
           mergeResult: result.mergeResult,
+          mergedAt: result.mergedAt,
+          baseChecks: result.baseChecks,
+          stageSummaries: result.stageSummaries,
         }),
         larkBinary,
         larkProfile: options.larkProfile,
@@ -458,7 +468,12 @@ export async function runFeishuBridge(options: FeishuBridgeOptions): Promise<voi
           quotaAfter: result.quotaAfter,
           commentUrl: result.commentUrl,
           checkRunUrl: result.checkRunUrl,
+          actionsRunUrl: result.actionsRunUrl,
+          mergePolicy: result.mergePolicy,
           mergeResult: result.mergeResult,
+          mergedAt: result.mergedAt,
+          baseChecks: result.baseChecks,
+          stageSummaries: result.stageSummaries,
         })
         const statusText = result.mergeResult?.merged
           ? '已自动合并'

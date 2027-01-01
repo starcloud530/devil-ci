@@ -43,7 +43,7 @@ export type PipelineDefinition = {
 
 export type DevilMode = 'nightmare' | 'strict'
 
-export type DevilBackend = 'openai-agent' | 'codex' | 'agy'
+export type DevilBackend = 'openai-agent' | 'gemini-agent' | 'codex' | 'agy'
 
 export type FindingPriority = 0 | 1 | 2 | 3
 
@@ -256,6 +256,8 @@ export type DevilReviewOptions = {
   agyBinary?: string
   apiKey?: string
   apiBaseUrl?: string
+  geminiApiKey?: string
+  geminiApiBaseUrl?: string
   timeoutMs?: number
   maxPathsPerShard?: number
   maxShardsPerLane?: number

@@ -6,8 +6,8 @@ import { listBuiltinChecks } from './builtin-checks.ts'
 import { formatUsd } from './cost.ts'
 import { planDevilReview, runDevilReview, runJudgeFromLanes, runSingleLane } from './engine.ts'
 import { installMacLaunchAgent, runFeishuBridge, sendApprovalCardForPr, sendFeishuCard } from './feishu-bridge.ts'
-import { buildErrorCard, buildResultCard, buildRunningCard } from './feishu-cards.ts'
-import { getGitHubAppClient, runPrReview } from './pr.ts'
+import { buildApprovalCard, buildErrorCard, buildResultCard, buildRunningCard } from './feishu-cards.ts'
+import { fetchBaseLockedMergePolicy, fetchPrMetadata, getGitHubAppClient, runPrReview } from './pr.ts'
 import { formatChannelShortLabel, inspectLocalQuota, type ReviewChannelId } from './quota.ts'
 import { extractPriorFindingsFromComment } from './render.ts'
 import type { DevilBackend, DevilMode, DevilReviewOptions, PrBackground, PriorFinding, ReviewLane } from './types.ts'
@@ -143,7 +143,7 @@ function printHelp(): void {
     '  devil-ci extract-priors --input <comment.md> --output <priors.json>',
     '  devil-ci quota [--json]                                                       # 查看本机实时额度与推荐通道',
     '  devil-ci github-app-check --repo <owner/repo>                                 # 验证 GitHub App 私钥、安装授权与临时令牌换取',
-    '  devil-ci pr --repo <owner/repo> --pr <num> [--channel auto|auto-free|agy-gemini|agy-claude|codex-local|openai-api] [--publish-status] [--auto-merge] [--ignore-self-check <name>] [--notify-feishu]',
+    '  devil-ci pr --repo <owner/repo> --pr <num> [--channel auto|auto-free|agy-gemini|agy-claude|codex-local|openai-api|gemini-api] [--publish-status] [--auto-merge] [--ignore-self-check <name>] [--notify-feishu]',
     '  devil-ci feishu-send-approval --repo <owner/repo> --pr <num> (--chat-id <oc_xxx> | --user-id <ou_xxx>) [--profile <name>]',
     '  devil-ci feishu-bridge --repos <owner/repo,...> (--chat-id <oc_xxx> | --user-id <ou_xxx>) [--approver <ou_xxx>] [--profile <name>] [--auto-dispatch]',
     '  devil-ci feishu-install-service --repos <owner/repo,...> (--chat-id <oc_xxx> | --user-id <ou_xxx>) [--approver <ou_xxx>] [--profile <name>] [--auto-dispatch]',
@@ -207,11 +207,12 @@ async function main(): Promise<void> {
         ? `${cq.planType ? `${cq.planType.toUpperCase()} ` : ''}${cq.primary.windowLabel}余 ${cq.primary.remainingPct}%`
         : '暂无近期会话额度快照'
       process.stdout.write([
-        `反重力 Gemini:     5h ${g?.fiveHourPct ?? '—'}% | 周 ${g?.weeklyPct ?? '—'}%`,
-        `反重力 Claude/GPT: 5h ${c?.fiveHourPct ?? '—'}% | 周 ${c?.weeklyPct ?? '—'}%`,
-        `本机 Codex:        ${snapshot.codexBinary ? `已就绪 (${codexPctText})` : 'CLI未在PATH'} (auth=${snapshot.codexLoggedIn ? '已登录' : '未登录'}, 今日 ${snapshot.codexTodayRuns} 次)`,
-        `OpenAI 赠金:       ${snapshot.openaiApiConfigured ? `本月已用 $${snapshot.openaiMonthlyEstimatedUsd.toFixed(2)} / $${snapshot.openaiMonthlyBudgetUsd}` : '未配置 OPENAI_API_KEY'}`,
-        `默认推荐通道:      ${formatChannelShortLabel(snapshot.recommended)} (${snapshot.recommendedReason})`,
+        `#1 反重力 Gemini Neon: 5h ${g?.fiveHourPct ?? '—'}% | 周 ${g?.weeklyPct ?? '—'}%`,
+        `#2 反重力 Claude:      5h ${c?.fiveHourPct ?? '—'}% | 周 ${c?.weeklyPct ?? '—'}%`,
+        `#3 本机 Codex Astra:   ${snapshot.codexBinary ? `已就绪 (${codexPctText})` : 'CLI未在PATH'} (auth=${snapshot.codexLoggedIn ? '已登录' : '未登录'}, 今日 ${snapshot.codexTodayRuns} 次)`,
+        `#4 OpenAI Sol 6.2 API: ${snapshot.openaiApiConfigured ? `本月已用 $${snapshot.openaiMonthlyEstimatedUsd.toFixed(2)} / $${snapshot.openaiMonthlyBudgetUsd}` : '未配置 OPENAI_API_KEY'}`,
+        `#5 Gemini Neon API:    ${snapshot.geminiApiConfigured ? `本月已用 $${snapshot.geminiMonthlyEstimatedUsd.toFixed(2)}` : '未配置 GEMINI_API_KEY'}`,
+        `优先级首选通道:        ${formatChannelShortLabel(snapshot.recommended)} (${snapshot.recommendedReason})`,
         '',
       ].join('\n'))
     }
@@ -257,7 +258,7 @@ async function main(): Promise<void> {
       return
     }
     const rawChannel = (strFlag(flags, 'channel') ?? 'auto') as ReviewChannelId
-    const validChannels = new Set<ReviewChannelId>(['auto', 'auto-free', 'agy-gemini', 'agy-claude', 'codex-local', 'openai-api'])
+    const validChannels = new Set<ReviewChannelId>(['auto', 'auto-free', 'agy-gemini', 'agy-claude', 'codex-local', 'openai-api', 'gemini-api'])
     if (!validChannels.has(rawChannel)) {
       process.stderr.write(`未知 --channel: ${rawChannel}\n`)
       process.exitCode = 2
@@ -274,7 +275,7 @@ async function main(): Promise<void> {
       ? `${process.env.GITHUB_SERVER_URL}/${process.env.GITHUB_REPOSITORY}/actions/runs/${process.env.GITHUB_RUN_ID}`
       : undefined
     const triggerLabel = actionsRunUrl
-      ? 'GitHub Actions Self-Hosted 自动执行'
+      ? 'Self-Hosted Actions · Base CI Passed'
       : rawChannel === 'auto-free'
         ? '本机自动执行（免费套餐）'
         : '本机 CLI 审阅'
@@ -304,9 +305,15 @@ async function main(): Promise<void> {
             card: buildRunningCard({
               repo: pr.repo,
               prNumber: pr.number,
+              prTitle: pr.title,
+              prAuthor: pr.author,
+              headRefName: pr.headRefName,
+              baseRefName: pr.baseRefName,
               headSha: pr.headSha,
               channelLabel: resolution.label,
+              channelTier: resolution.tier,
               autoDispatched: true,
+              triggerLabel,
               quotaReason: rawChannel === 'auto-free' ? quotaBefore.recommendedFreeReason : quotaBefore.recommendedReason,
               mergePolicy,
               actionsRunUrl,
@@ -326,7 +333,12 @@ async function main(): Promise<void> {
             quotaAfter: result.quotaAfter,
             commentUrl: result.commentUrl,
             checkRunUrl: result.checkRunUrl,
+            actionsRunUrl: result.actionsRunUrl ?? actionsRunUrl,
+            mergePolicy: result.mergePolicy,
             mergeResult: result.mergeResult,
+            mergedAt: result.mergedAt,
+            baseChecks: result.baseChecks,
+            stageSummaries: result.stageSummaries,
           }),
         }).catch((e) => process.stderr.write(`[devil-ci:pr] 飞书报告通知发送失败（非致命）: ${e instanceof Error ? e.message : String(e)}\n`))
       }
@@ -338,17 +350,51 @@ async function main(): Promise<void> {
     } catch (err: unknown) {
       const msg = err instanceof Error ? err.message : String(err)
       if (feishuTarget) {
-        await sendFeishuCard({
-          target: feishuTarget,
-          larkProfile: feishuProfile,
-          card: buildErrorCard({
-            repo,
-            prNumber,
-            headSha: startedHeadSha,
-            channelLabel: startedLabel,
-            errorMessage: msg,
-          }),
-        }).catch(() => {})
+        if (msg.includes('no_free_channel_available')) {
+          try {
+            const [prMeta, quotaNow] = await Promise.all([
+              fetchPrMetadata(repo, prNumber),
+              inspectLocalQuota(),
+            ])
+            const mergePolicy = await fetchBaseLockedMergePolicy(repo, prMeta.baseSha)
+            await sendFeishuCard({
+              target: feishuTarget,
+              larkProfile: feishuProfile,
+              card: buildApprovalCard({
+                pr: prMeta,
+                quota: quotaNow,
+                mergePolicy,
+                degradedReason: quotaNow.recommendedFreeReason,
+              }),
+            })
+          } catch {
+            await sendFeishuCard({
+              target: feishuTarget,
+              larkProfile: feishuProfile,
+              card: buildErrorCard({
+                repo,
+                prNumber,
+                headSha: startedHeadSha,
+                channelLabel: startedLabel,
+                errorMessage: msg,
+                actionsRunUrl,
+              }),
+            }).catch(() => {})
+          }
+        } else {
+          await sendFeishuCard({
+            target: feishuTarget,
+            larkProfile: feishuProfile,
+            card: buildErrorCard({
+              repo,
+              prNumber,
+              headSha: startedHeadSha,
+              channelLabel: startedLabel,
+              errorMessage: msg,
+              actionsRunUrl,
+            }),
+          }).catch(() => {})
+        }
       }
       process.stderr.write(`[devil-ci:pr] FATAL: ${msg}\n`)
       process.exitCode = 2

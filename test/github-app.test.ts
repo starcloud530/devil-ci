@@ -376,10 +376,12 @@ test('buildAnnotationsFromVerdict maps P0/P1 to failure, P2 to warning, P3 to no
     openaiApiConfigured: false,
     openaiMonthlyBudgetUsd: 200,
     openaiMonthlyEstimatedUsd: 0,
-    recommended: 'agy-claude' as const,
-    recommendedReason: 'Claude 95%',
-    recommendedFree: 'agy-claude' as const,
-    recommendedFreeReason: 'Claude 95%',
+    geminiApiConfigured: true,
+    geminiMonthlyEstimatedUsd: 0,
+    recommended: 'agy-gemini' as const,
+    recommendedReason: '#1 反重力 Gemini Neon High 剩余 90%',
+    recommendedFree: 'agy-gemini' as const,
+    recommendedFreeReason: '#1 反重力 Gemini Neon High 剩余 90%',
   }
 
   // Approval card no longer shows a per-click auto-merge button; instead it displays repo-level base-locked policy
@@ -396,26 +398,59 @@ test('buildAnnotationsFromVerdict maps P0/P1 to failure, P2 to warning, P3 to no
   const autoRunCard = JSON.stringify(buildRunningCard({
     repo: pr.repo,
     prNumber: pr.number,
+    prTitle: pr.title,
+    prAuthor: pr.author,
+    headRefName: pr.headRefName,
+    baseRefName: pr.baseRefName,
     headSha: pr.headSha,
-    channelLabel: '反重力 Claude/GPT',
+    channelLabel: '反重力 Gemini Neon High',
+    channelTier: 1,
     autoDispatched: true,
-    quotaReason: '反重力 Claude 剩余 95%',
+    quotaReason: '#1 反重力 Gemini Neon High 剩余 90%',
     mergePolicy: { auto: true, method: 'squash', deleteBranch: true },
     actionsRunUrl: 'https://github.com/example/demo/actions/runs/999',
   }))
-  assert.match(autoRunCard, /已自动开跑/)
-  assert.match(autoRunCard, /查看 GitHub Actions 实时流水线/)
+  assert.match(autoRunCard, /Devil CI Started/)
+  assert.match(autoRunCard, /View Actions Run/)
 
   const passCard = JSON.stringify(buildResultCard({
     pr,
-    resolution: { channel: 'agy-claude', label: '反重力 Claude', backend: 'agy', prosecutorEffort: 'medium', judgeEffort: 'high' },
+    resolution: { channel: 'agy-gemini', tier: 1, label: '反重力 Gemini Neon High', backend: 'agy', prosecutorEffort: 'high', judgeEffort: 'high' },
     verdict: { ...verdict, blocking_findings: [] },
     quotaAfter: quota,
+    commentUrl: 'https://github.com/example/demo/pull/42#issuecomment-1',
     checkRunUrl: 'https://github.com/example/demo/runs/777',
+    actionsRunUrl: 'https://github.com/example/demo/actions/runs/999',
+    baseChecks: [
+      { name: '0a. Core & Audit', status: 'completed', conclusion: 'success', durationMs: 77_000, htmlUrl: 'https://github.com/example/demo/runs/101' },
+      { name: '0b. Orchestrate Tests', status: 'completed', conclusion: 'success', durationMs: 59_000, htmlUrl: 'https://github.com/example/demo/runs/102' },
+    ],
+    stageSummaries: [
+      { id: 'stage-1', name: '1. 交付与文档', status: 'passed', durationMs: 34_000, subSummary: '1a · 1b · 1c (0 阻断)', detailsUrl: 'https://github.com/example/demo/runs/201' },
+      { id: 'judge', name: '6. Judge & Gate', status: 'passed', durationMs: 18_000, subSummary: '0 blocking', detailsUrl: 'https://github.com/example/demo/runs/777' },
+    ],
   }))
   assert.match(passCard, /devil_ci_merge/)
-  assert.match(passCard, /一键 Squash 合并到主干/)
-  assert.match(passCard, /查看 GitHub Checks 行内报告/)
+  assert.match(passCard, /一键 Squash 合并到 main/)
+  assert.match(passCard, /0a\. Core & Audit/)
+  assert.match(passCard, /1m17s/)
+  assert.match(passCard, /Summary Report/)
+  assert.match(passCard, /Checked Commit/)
+
+  const mergedCard = JSON.stringify(buildResultCard({
+    pr,
+    resolution: { channel: 'agy-gemini', tier: 1, label: '反重力 Gemini Neon High', backend: 'agy', prosecutorEffort: 'high', judgeEffort: 'high' },
+    verdict: { ...verdict, blocking_findings: [] },
+    quotaAfter: quota,
+    commentUrl: 'https://github.com/example/demo/pull/42#issuecomment-1',
+    actionsRunUrl: 'https://github.com/example/demo/actions/runs/999',
+    mergeResult: { merged: true, sha: 'abc1234567', message: 'merged', branchDeleted: true, actor: 'github-app' },
+    mergedAt: '2027-01-02T02:18:42Z',
+  }))
+  assert.match(mergedCard, /Merged into main/)
+  assert.match(mergedCard, /starcloud-devil-ci\[bot\]/)
+  assert.match(mergedCard, /Merge Commit/)
+  assert.doesNotMatch(mergedCard, /devil_ci_merge/)
 
   const mergeCard = JSON.stringify(buildMergeResultCard({
     repo: pr.repo,
@@ -423,6 +458,6 @@ test('buildAnnotationsFromVerdict maps P0/P1 to failure, P2 to warning, P3 to no
     headSha: pr.headSha,
     result: { merged: true, sha: 'abc1234', message: 'merged ok', branchDeleted: true, actor: 'github-app' },
   }))
-  assert.match(mergeCard, /GitHub App Bot/)
-  assert.match(mergeCard, /已合并/)
+  assert.match(mergeCard, /starcloud-devil-ci\[bot\]/)
+  assert.match(mergeCard, /Merged/)
 })

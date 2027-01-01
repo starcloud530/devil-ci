@@ -5,6 +5,7 @@ import { fileURLToPath } from 'node:url'
 import { runAgyReadOnly } from './agy.ts'
 import { isHybridBuiltin, matchesBuiltinScope } from './builtin-checks.ts'
 import { runCodexReadOnly } from './codex.ts'
+import { runGeminiReadOnlyAgent } from './gemini-agent.ts'
 import { sumUsage, type TokenUsage } from './cost.ts'
 import { runHybridDeterministicPrepass } from './deterministic.ts'
 import {
@@ -158,7 +159,7 @@ export async function planDevilReview(options: DevilReviewOptions): Promise<Revi
   }
 }
 
-function resolveBackend(options: DevilReviewOptions): 'openai-agent' | 'codex' | 'agy' {
+function resolveBackend(options: DevilReviewOptions): 'openai-agent' | 'gemini-agent' | 'codex' | 'agy' {
   if (options.backend) return options.backend
   if (options.agyBinary || process.env.DEVIL_CI_AGY_BIN) return 'agy'
   if (options.codexBinary || process.env.DEVIL_CI_CODEX_BIN) return 'codex'
@@ -214,6 +215,23 @@ async function invokeReadOnlyReviewer(params: {
       timeoutMs,
       label: params.label,
       extraEnv: options.extraEnv,
+    })
+  }
+  if (backend === 'gemini-agent') {
+    return runGeminiReadOnlyAgent({
+      checkoutDir: params.checkoutDir,
+      workDir: params.workDir,
+      schemaPath: params.schemaPath,
+      outputJsonPath: params.outputJsonPath,
+      prompt: params.prompt,
+      model: params.model,
+      thinkingLevel: params.reasoningEffort,
+      apiKey: options.geminiApiKey,
+      apiBaseUrl: options.geminiApiBaseUrl,
+      timeoutMs,
+      label: params.label,
+      defaultBaseSha: params.defaultBaseSha,
+      defaultHeadSha: params.defaultHeadSha,
     })
   }
   return runOpenAiReadOnlyAgent({

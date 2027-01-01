@@ -80,6 +80,23 @@ export type RunPrReviewOptions = {
   }) => void | Promise<void>
 }
 
+export type BaseCheckCardItem = {
+  name: string
+  status: string
+  conclusion: string | null
+  durationMs: number | null
+  htmlUrl?: string
+}
+
+export type StageCardItem = {
+  id: string
+  name: string
+  status: 'passed' | 'blocked' | 'skipped' | 'error'
+  durationMs: number
+  subSummary: string
+  detailsUrl?: string
+}
+
 export type RunPrReviewResult = {
   pr: PrMetadata
   resolution: ChannelResolution
@@ -90,9 +107,13 @@ export type RunPrReviewResult = {
   reportPath: string
   commentUrl?: string
   checkRunUrl?: string
+  actionsRunUrl?: string
   statusState?: 'success' | 'failure' | 'error'
   mergePolicy: PipelineMergePolicy
   mergeResult?: DeterministicMergeResult
+  mergedAt?: string
+  baseChecks: BaseCheckCardItem[]
+  stageSummaries: StageCardItem[]
   authMode: 'github-app' | 'gh-cli'
 }
 
@@ -626,6 +647,74 @@ export async function mergePrDeterministic(params: {
   }
 }
 
+async function fetchBaseChecksForCommit(params: {
+  repo: string
+  headSha: string
+  stateDir: string
+  ignoreSelfCheck?: string
+}): Promise<BaseCheckCardItem[]> {
+  try {
+    const appClient = getGitHubAppClient(params.stateDir)
+    const raw = appClient
+      ? await appClient.repoRequest<{
+        check_runs?: Array<{
+          name: string
+          status: string
+          conclusion: string | null
+          started_at?: string | null
+          completed_at?: string | null
+          html_url?: string
+          app?: { slug?: string }
+        }>
+      }>(params.repo, 'GET', `/repos/${params.repo}/commits/${params.headSha}/check-runs?per_page=100`)
+      : JSON.parse(await runGh(
+        ['api', `repos/${params.repo}/commits/${params.headSha}/check-runs?per_page=100`],
+        undefined,
+        params.repo,
+      )) as {
+        check_runs?: Array<{
+          name: string
+          status: string
+          conclusion: string | null
+          started_at?: string | null
+          completed_at?: string | null
+          html_url?: string
+          app?: { slug?: string }
+        }>
+      }
+
+    const skipNames = new Set(['devil', 'Devil Approval Gate', 'check'])
+    if (params.ignoreSelfCheck) skipNames.add(params.ignoreSelfCheck)
+
+    const byName = new Map<string, BaseCheckCardItem>()
+    for (const cr of raw.check_runs ?? []) {
+      if (!cr.name || cr.name.startsWith('devil-ci /') || skipNames.has(cr.name)) continue
+      const startedMs = cr.started_at ? Date.parse(cr.started_at) : NaN
+      const completedMs = cr.completed_at ? Date.parse(cr.completed_at) : NaN
+      const durationMs = Number.isFinite(startedMs) && Number.isFinite(completedMs) && completedMs >= startedMs
+        ? completedMs - startedMs
+        : null
+      const candidate: BaseCheckCardItem = {
+        name: cr.name,
+        status: cr.status,
+        conclusion: cr.conclusion,
+        durationMs,
+        htmlUrl: cr.html_url,
+      }
+      const prev = byName.get(cr.name)
+      // Prefer non-skipped runs when a PR re-run or draft transition leaves an earlier skipped entry.
+      if (!prev || (prev.conclusion === 'skipped' && candidate.conclusion !== 'skipped')) {
+        byName.set(cr.name, candidate)
+      }
+    }
+    return [...byName.values()]
+      .filter((c) => c.conclusion !== 'skipped')
+      .sort((a, b) => a.name.localeCompare(b.name))
+  } catch {
+    return []
+  }
+}
+
 export async function runPrReview(options: RunPrReviewOptions): Promise<RunPrReviewResult> {
   const stateDir = options.stateDir ?? defaultStateDir()
   const ledgerPath = join(stateDir, 'quota-ledger.json')
@@ -644,7 +733,10 @@ export async function runPrReview(options: RunPrReviewOptions): Promise<RunPrRev
     throw new Error('本机未检测到 codex CLI 可执行文件，请安装 @openai/codex 或设置 DEVIL_CI_CODEX_BIN，或在飞书卡片选择反重力/OpenAI 通道')
   }
   if (resolution.channel === 'openai-api' && !process.env.OPENAI_API_KEY?.trim()) {
-    throw new Error('未检测到 OPENAI_API_KEY，无法使用云端 OpenAI 赠金通道')
+    throw new Error('未检测到 OPENAI_API_KEY，无法使用 #4 OpenAI API Sol 6.2 High 通道')
+  }
+  if (resolution.channel === 'gemini-api' && !process.env.GEMINI_API_KEY?.trim()) {
+    throw new Error('未检测到 GEMINI_API_KEY，无法使用 #5 Gemini API Neon High 通道')
   }
 
   options.onProgress?.(`正在拉取 ${pr.repo}#${pr.number} (${pr.baseSha.slice(0, 7)}..${pr.headSha.slice(0, 7)}) 到隔离缓存仓...`)
@@ -678,6 +770,9 @@ export async function runPrReview(options: RunPrReviewOptions): Promise<RunPrRev
   const gateContext = options.statusContext ?? DEFAULT_GATE_CONTEXT
   const publishGranular = options.publishStatus === true && options.granularStatus !== false
   const checkRunIds = new Map<string, number>()
+  const checkRunUrls = new Map<string, string>()
+  let judgeStartedAt = 0
+  let judgeDurationMs = 0
 
   const safeStatus = async (params: {
     context: string
@@ -706,6 +801,7 @@ export async function runPrReview(options: RunPrReviewOptions): Promise<RunPrRev
           summary: params.description,
         })
         checkRunIds.set(params.context, res.id)
+        if (res.htmlUrl) checkRunUrls.set(params.context, res.htmlUrl)
       } catch {
         // Fallback to commit status below
       }
@@ -796,12 +892,17 @@ export async function runPrReview(options: RunPrReviewOptions): Promise<RunPrRev
       return
     }
     if (ev.type === 'judge_start') {
+      judgeStartedAt = Date.now()
       await safeStatus({
         context: activeJudgeContext,
         state: 'pending',
         checkStatus: 'in_progress',
         description: `Judge adjudicating ${ev.candidateCount} finding(s) via ${resolution.label}...`,
       })
+      return
+    }
+    if (ev.type === 'judge_done' && judgeStartedAt > 0) {
+      judgeDurationMs = Math.max(0, Date.now() - judgeStartedAt)
     }
   }
 
@@ -820,6 +921,8 @@ export async function runPrReview(options: RunPrReviewOptions): Promise<RunPrRev
       codexUseLocalLogin: resolution.codexUseLocalLogin,
       apiKey: resolution.backend === 'openai-agent' ? process.env.OPENAI_API_KEY : undefined,
       apiBaseUrl: process.env.OPENAI_BASE_URL,
+      geminiApiKey: resolution.backend === 'gemini-agent' ? process.env.GEMINI_API_KEY : undefined,
+      geminiApiBaseUrl: process.env.GEMINI_API_BASE_URL,
       prosecutorModel: resolution.prosecutorModel,
       prosecutorReasoningEffort: resolution.prosecutorEffort,
       judgeModel: resolution.judgeModel,
@@ -927,6 +1030,7 @@ export async function runPrReview(options: RunPrReviewOptions): Promise<RunPrRev
   }
 
   let mergeResult: DeterministicMergeResult | undefined
+  let mergedAt: string | undefined
   const shouldAutoMerge = options.autoMerge === true || mergePolicy.auto === true
   const ignoreSelfCheckName = options.ignoreSelfCheck?.trim() || process.env.DEVIL_CI_SELF_CHECK_NAME?.trim() || undefined
   if (
@@ -947,6 +1051,7 @@ export async function runPrReview(options: RunPrReviewOptions): Promise<RunPrRev
         ignoreInProgressCheckNames: ignoreSelfCheckName ? [ignoreSelfCheckName] : undefined,
         stateDir,
       })
+      if (mergeResult.merged) mergedAt = new Date().toISOString()
     } catch (err: unknown) {
       mergeResult = {
         merged: false,
@@ -955,6 +1060,107 @@ export async function runPrReview(options: RunPrReviewOptions): Promise<RunPrRev
       }
     }
   }
+
+  // Aggregate base CI checks (0a~0d, Gitleaks, etc.) and Devil CI stage summaries for Feishu report card.
+  const baseChecks = await fetchBaseChecksForCommit({
+    repo: pr.repo,
+    headSha: pr.headSha,
+    stateDir,
+    ignoreSelfCheck: ignoreSelfCheckName,
+  })
+
+  const blockingByLane = new Map<string, number>()
+  for (const b of verdict.blocking_findings) {
+    blockingByLane.set(b.lane, (blockingByLane.get(b.lane) ?? 0) + 1)
+  }
+  const advisoryByLane = new Map<string, number>()
+  for (const a of verdict.advisory_findings) {
+    advisoryByLane.set(a.lane, (advisoryByLane.get(a.lane) ?? 0) + 1)
+  }
+
+  const stageSummaries: StageCardItem[] = []
+  const pipelineStages = baseLocked.pipeline?.stages ?? []
+  if (pipelineStages.length > 0) {
+    for (const st of pipelineStages) {
+      const stepIds = new Set(st.steps.map((s) => s.id))
+      const stageLanes = verdict.lanes.filter((l) => l.stageId === st.id || stepIds.has(l.lane))
+      const allSkipped = stageLanes.length > 0 && stageLanes.every((l) => l.status === 'skipped')
+      const anyFailed = stageLanes.some((l) => l.status === 'failed')
+      let blockingCount = 0
+      let advisoryCount = 0
+      let maxDur = 0
+      let firstBlockingUrl: string | undefined
+      let firstStepUrl: string | undefined
+      for (const sp of st.steps) {
+        const bCount = blockingByLane.get(sp.id) ?? 0
+        blockingCount += bCount
+        advisoryCount += advisoryByLane.get(sp.id) ?? 0
+        const url = checkRunUrls.get(stepStatusContext(sp.name))
+        if (url && !firstStepUrl) firstStepUrl = url
+        if (bCount > 0 && url && !firstBlockingUrl) firstBlockingUrl = url
+      }
+      for (const l of stageLanes) {
+        if (l.durationMs > maxDur) maxDur = l.durationMs
+      }
+      const status: StageCardItem['status'] = anyFailed
+        ? 'error'
+        : allSkipped
+          ? 'skipped'
+          : blockingCount > 0
+            ? 'blocked'
+            : 'passed'
+      const stepLabels = st.steps.map((sp) => sp.name.replace(/^\d+[a-z]\.\s*/i, '')).join(' · ')
+      const subSummary = allSkipped
+        ? `Skipped${verdict.fail_fast_stopped_stage ? ` (fail_fast stopped at ${verdict.fail_fast_stopped_stage})` : ''}`
+        : anyFailed
+          ? `${stepLabels} (执行异常)`
+          : blockingCount > 0
+            ? `${stepLabels} (${blockingCount} 阻断${advisoryCount > 0 ? ` · ${advisoryCount} P3 建议` : ''})`
+            : `${stepLabels} (0 阻断${advisoryCount > 0 ? ` · ${advisoryCount} P3 建议` : ''})`
+      stageSummaries.push({
+        id: st.id,
+        name: st.name,
+        status,
+        durationMs: maxDur,
+        subSummary,
+        detailsUrl: firstBlockingUrl ?? firstStepUrl ?? checkRunUrl ?? commentUrl,
+      })
+    }
+  } else {
+    // Legacy non-pipeline repo fallback: one row per lane
+    for (const l of verdict.lanes) {
+      const name = l.stepName ?? l.lane
+      const bCount = blockingByLane.get(l.lane) ?? 0
+      const status: StageCardItem['status'] = l.status === 'failed'
+        ? 'error'
+        : l.status === 'skipped'
+          ? 'skipped'
+          : bCount > 0
+            ? 'blocked'
+            : 'passed'
+      stageSummaries.push({
+        id: l.lane,
+        name,
+        status,
+        durationMs: l.durationMs,
+        subSummary: `${l.reviewedPaths.length}/${l.assignedPaths.length} paths · ${bCount} 阻断`,
+        detailsUrl: checkRunUrls.get(stepStatusContext(name)) ?? checkRunUrl ?? commentUrl,
+      })
+    }
+  }
+  const judgeName = baseLocked.pipeline?.judgeName ?? '6. Judge & Gate'
+  stageSummaries.push({
+    id: 'judge',
+    name: judgeName,
+    status: verdict.conclusion === 'pass' ? 'passed' : verdict.conclusion === 'blocked' ? 'blocked' : 'error',
+    durationMs: judgeDurationMs,
+    subSummary: `${verdict.blocking_findings.length} blocking · ${verdict.advisory_findings.length} advisory · ${verdict.unresolved_prior_ids.length} unresolved priors`,
+    detailsUrl: checkRunUrl ?? commentUrl,
+  })
+
+  const actionsRunUrl = process.env.GITHUB_SERVER_URL && process.env.GITHUB_REPOSITORY && process.env.GITHUB_RUN_ID
+    ? `${process.env.GITHUB_SERVER_URL}/${process.env.GITHUB_REPOSITORY}/actions/runs/${process.env.GITHUB_RUN_ID}`
+    : undefined
 
   // Clean temporary worktrees under outputDir if any remain while keeping report.md & verdict.json.
   await rm(join(outputDir, '_work'), { recursive: true, force: true }).catch(() => {})
@@ -970,9 +1176,13 @@ export async function runPrReview(options: RunPrReviewOptions): Promise<RunPrRev
     reportPath,
     commentUrl,
     checkRunUrl,
+    actionsRunUrl,
     statusState,
     mergePolicy,
     mergeResult,
+    mergedAt,
+    baseChecks,
+    stageSummaries,
     authMode,
   }
 }
