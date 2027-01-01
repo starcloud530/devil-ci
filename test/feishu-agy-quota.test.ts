@@ -271,6 +271,44 @@ process.stdout.write(JSON.stringify({
       label: 'test-agy-retry',
     })
     assert.deepEqual(resRetry.rawJson, { ok: true, echoed: 'yes', model: 'gemini-pro-orchestrator-neon' })
+
+    // 3. Transient empty structured_output on attempt 1 must auto-retry once after backoff and succeed
+    const flakyAgy = join(dir, 'flaky-agy.mjs')
+    const counterFile = join(dir, 'flaky.count')
+    await writeFile(
+      flakyAgy,
+      `#!/usr/bin/env node
+import { existsSync, readFileSync, writeFileSync } from 'node:fs'
+readFileSync(0, 'utf8')
+const count = existsSync(${JSON.stringify(counterFile)}) ? Number(readFileSync(${JSON.stringify(counterFile)}, 'utf8')) : 0
+writeFileSync(${JSON.stringify(counterFile)}, String(count + 1), 'utf8')
+if (count === 0) {
+  process.stdout.write(JSON.stringify({ status: 'SUCCESS', response: '' }) + '\\n')
+  process.exit(0)
+}
+process.stdout.write(JSON.stringify({
+  status: 'SUCCESS',
+  structured_output: { ok: true, recovered: true },
+  usage: { input_tokens: 500, output_tokens: 40 },
+}) + '\\n')
+`,
+      'utf8',
+    )
+    await chmod(flakyAgy, 0o755)
+
+    const resFlaky = await runAgyReadOnly({
+      agyBinary: flakyAgy,
+      checkoutDir: dir,
+      workDir: join(dir, 'work3'),
+      schemaPath,
+      outputJsonPath: outPath,
+      prompt: 'hello-prosecutor',
+      model: 'gemini-4-neon-medium',
+      reasoningEffort: 'medium',
+      timeoutMs: 30_000,
+      label: 'test-agy-flaky',
+    })
+    assert.deepEqual(resFlaky.rawJson, { ok: true, recovered: true })
   } finally {
     await rm(dir, { recursive: true, force: true })
   }
