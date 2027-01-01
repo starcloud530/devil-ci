@@ -2,6 +2,7 @@
 import { readFile, writeFile } from 'node:fs/promises'
 import { resolve } from 'node:path'
 
+import { listBuiltinChecks } from './builtin-checks.ts'
 import { formatUsd } from './cost.ts'
 import { planDevilReview, runDevilReview, runJudgeFromLanes, runSingleLane } from './engine.ts'
 import { installMacLaunchAgent, runFeishuBridge, sendApprovalCardForPr } from './feishu-bridge.ts'
@@ -137,6 +138,7 @@ function printHelp(): void {
     '  devil-ci plan   --repo <dir> --base <ref> --head <ref> --output <dir> [选项]   # 计算触发通道',
     '  devil-ci lane   --lane <name> --repo <dir> --base <ref> --head <ref> --output <dir>',
     '  devil-ci judge  --lanes-dir <dir> --repo <dir> --base <ref> --head <ref> --output <dir>',
+    '  devil-ci checks [--json]                                                      # 列出引擎内置的通用检查库（确定性 + AI）',
     '  devil-ci extract-priors --input <comment.md> --output <priors.json>',
     '  devil-ci quota [--json]                                                       # 查看本机实时额度与推荐通道',
     '  devil-ci pr --repo <owner/repo> --pr <num> [--channel auto|agy-gemini|agy-claude|codex-local|openai-api] [--publish-status]',
@@ -154,6 +156,26 @@ async function main(): Promise<void> {
 
   if (command === 'help' || command === '--help' || command === '-h') {
     printHelp()
+    return
+  }
+
+  if (command === 'checks') {
+    const list = listBuiltinChecks()
+    if (flags.json === true) {
+      process.stdout.write(JSON.stringify(list, null, 2) + '\n')
+    } else {
+      const lines = [
+        'Devil CI 内置通用检查库（5 关 fail_fast 漏斗 · 可在 .devilci/pipeline.yaml 用 `extends: builtin:default` 一键继承或按项 `uses:` 编排）：',
+        '',
+      ]
+      for (const item of list) {
+        const stageTag = item.kind === 'judge' ? '[终审门禁]' : `[Stage ${item.stageOrder}]`
+        const kindTag = item.kind === 'hybrid' ? '确定性快检+AI' : item.kind === 'judge' ? '独立二审法官' : 'AI深度审查'
+        lines.push(`  ${stageTag} ${item.id.padEnd(32)} (${kindTag})  ${item.shortDescription}`)
+      }
+      lines.push('')
+      process.stdout.write(lines.join('\n'))
+    }
     return
   }
 
