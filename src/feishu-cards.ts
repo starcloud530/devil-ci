@@ -1,4 +1,5 @@
 import { formatUsd } from './cost.ts'
+import type { DeterministicMergeResult } from './github-app.ts'
 import type { PrMetadata } from './pr.ts'
 import {
   formatChannelShortLabel,
@@ -15,6 +16,14 @@ export type ApprovalActionPayload = {
   pr: number
   head_sha: string
   choice: ReviewChannelId | 'skip'
+  auto_merge?: boolean
+}
+
+export type MergeActionPayload = {
+  kind: 'devil_ci_merge'
+  repo: string
+  pr: number
+  head_sha: string
 }
 
 function fmtAgyLine(label: string, group: AgyGroupQuota | null): string {
@@ -52,7 +61,7 @@ function fmtOpenAiLine(q: QuotaSnapshot): string {
 function makeButton(
   text: string,
   payload: ApprovalActionPayload,
-  type: 'primary_filled' | 'default' | 'danger' = 'default',
+  type: 'primary_filled' | 'primary' | 'default' | 'danger' = 'default',
   width: 'default' | 'fill' = 'default',
 ): Record<string, unknown> {
   return {
@@ -197,12 +206,39 @@ export function buildApprovalCard(params: {
           tag: 'markdown',
           content: `<font color='grey'>推荐：${quota.recommendedReason}。点击按钮开始审阅，不点不扣额度。</font>`,
         },
-        makeButton(
-          `批准执行（推荐：${recLabel}）`,
-          { ...basePayload, choice: 'auto' },
-          'primary_filled',
-          'fill',
-        ),
+        {
+          tag: 'column_set',
+          flex_mode: 'none',
+          horizontal_spacing: '8px',
+          columns: [
+            {
+              tag: 'column',
+              width: 'weighted',
+              weight: 1,
+              elements: [
+                makeButton(
+                  `批准执行（${recLabel}）`,
+                  { ...basePayload, choice: 'auto', auto_merge: false },
+                  'primary_filled',
+                  'fill',
+                ),
+              ],
+            },
+            {
+              tag: 'column',
+              width: 'weighted',
+              weight: 1,
+              elements: [
+                makeButton(
+                  '⚡ 批准并通过后自动合并',
+                  { ...basePayload, choice: 'auto', auto_merge: true },
+                  'primary',
+                  'fill',
+                ),
+              ],
+            },
+          ],
+        },
         {
           tag: 'column_set',
           flex_mode: 'none',
@@ -380,12 +416,20 @@ export function buildResultCard(params: {
   verdict: DevilVerdict
   quotaAfter: QuotaSnapshot
   commentUrl?: string
+  checkRunUrl?: string
+  mergeResult?: DeterministicMergeResult
 }): Record<string, unknown> {
-  const { pr, resolution, verdict, quotaAfter, commentUrl } = params
+  const { pr, resolution, verdict, quotaAfter, commentUrl, checkRunUrl, mergeResult } = params
   const isPass = verdict.conclusion === 'pass'
   const isBlocked = verdict.conclusion === 'blocked'
   const template = isPass ? 'green' : isBlocked ? 'red' : 'orange'
-  const tagText = isPass ? '✅ 审阅放行' : isBlocked ? `🛑 阻断 (${verdict.blocking_findings.length})` : '⚠️ 执行异常'
+  const tagText = mergeResult?.merged
+    ? '🎉 已自动合并'
+    : isPass
+      ? '✅ 审阅放行'
+      : isBlocked
+        ? `🛑 阻断 (${verdict.blocking_findings.length})`
+        : '⚠️ 执行异常'
   const tagColor = isPass ? 'green' : isBlocked ? 'red' : 'orange'
   const bgColor = isPass ? 'green-50' : isBlocked ? 'red-50' : 'orange-50'
   const durationSec = (verdict.duration_ms / 1000).toFixed(1)
@@ -395,7 +439,12 @@ export function buildResultCard(params: {
 
   const detailLines: string[] = []
   if (isPass) {
-    detailLines.push(`所有适用通道均通过 100% 路径覆盖与二审复核，已回写 GitHub \`devil-ci/review = success\`。`)
+    detailLines.push(`所有适用通道均通过 100% 路径覆盖与二审复核，已回写 GitHub 检查状态。`)
+    if (mergeResult?.merged) {
+      detailLines.push(`**🎉 自动合并完成**：${mergeResult.message}`)
+    } else if (mergeResult && !mergeResult.merged) {
+      detailLines.push(`**⚠️ 未自动合并**：${mergeResult.message}`)
+    }
   } else if (isBlocked) {
     detailLines.push('**阻断项明细（前 8 项）：**')
     for (const item of verdict.blocking_findings.slice(0, 8)) {
@@ -416,6 +465,43 @@ export function buildResultCard(params: {
     fmtAgyLine('反重力 Gemini', quotaAfter.agyGemini),
     fmtAgyLine('反重力 Claude/GPT', quotaAfter.agyClaude),
   ].join(' ｜ ')
+
+  const actionElements: Record<string, unknown>[] = []
+  if (isPass && !mergeResult?.merged) {
+    const mergePayload: MergeActionPayload = {
+      kind: 'devil_ci_merge',
+      repo: pr.repo,
+      pr: pr.number,
+      head_sha: pr.headSha,
+    }
+    actionElements.push({
+      tag: 'button',
+      text: { tag: 'plain_text', content: '✅ 一键 Squash 合并到主干' },
+      type: 'primary_filled',
+      width: 'fill',
+      behaviors: [
+        {
+          type: 'callback',
+          value: mergePayload,
+        },
+      ],
+    })
+  }
+  actionElements.push({
+    tag: 'button',
+    text: { tag: 'plain_text', content: checkRunUrl ? '查看 GitHub Checks 行内报告' : '查看 GitHub PR 完整报告' },
+    type: isPass && !mergeResult?.merged ? 'default' : 'primary_filled',
+    width: 'fill',
+    behaviors: [
+      {
+        type: 'open_url',
+        default_url: checkRunUrl ?? commentUrl ?? pr.url,
+        pc_url: '',
+        ios_url: '',
+        android_url: '',
+      },
+    ],
+  })
 
   return {
     schema: '2.0',
@@ -491,20 +577,47 @@ export function buildResultCard(params: {
           tag: 'markdown',
           content: `<font color='grey'>执行后剩余额度：${quotaAfterLines}</font>`,
         },
+        ...actionElements,
+      ],
+    },
+  }
+}
+
+export function buildMergeResultCard(params: {
+  repo: string
+  prNumber: number
+  headSha: string
+  result: DeterministicMergeResult
+}): Record<string, unknown> {
+  const ok = params.result.merged
+  const template = ok ? 'green' : 'orange'
+  const tagText = ok ? '已合并' : '未合并'
+  return {
+    schema: '2.0',
+    config: {
+      update_multi: true,
+      width_mode: 'default',
+      summary: {
+        content: `[${tagText}] ${params.repo}#${params.prNumber}`,
+      },
+    },
+    header: {
+      title: { tag: 'plain_text', content: `Devil CI 合并结果 · ${params.repo}#${params.prNumber}` },
+      subtitle: { tag: 'plain_text', content: `提交 ${params.headSha.slice(0, 7)} · ${params.result.actor === 'github-app' ? 'GitHub App Bot' : '宿主机 gh'} · ${nowHms()}` },
+      template,
+      text_tag_list: [
+        { tag: 'text_tag', text: { tag: 'plain_text', content: tagText }, color: template },
+      ],
+    },
+    body: {
+      direction: 'vertical',
+      padding: '12px 12px 16px 12px',
+      elements: [
         {
-          tag: 'button',
-          text: { tag: 'plain_text', content: '查看 GitHub PR 完整报告' },
-          type: 'primary_filled',
-          width: 'fill',
-          behaviors: [
-            {
-              type: 'open_url',
-              default_url: commentUrl ?? pr.url,
-              pc_url: '',
-              ios_url: '',
-              android_url: '',
-            },
-          ],
+          tag: 'markdown',
+          content: ok
+            ? `🎉 ${params.result.message}${params.result.branchDeleted ? '，并已清理源分支。' : '。'}`
+            : `⚠️ 未执行合并：${params.result.message}`,
         },
       ],
     },

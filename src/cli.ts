@@ -6,7 +6,7 @@ import { listBuiltinChecks } from './builtin-checks.ts'
 import { formatUsd } from './cost.ts'
 import { planDevilReview, runDevilReview, runJudgeFromLanes, runSingleLane } from './engine.ts'
 import { installMacLaunchAgent, runFeishuBridge, sendApprovalCardForPr } from './feishu-bridge.ts'
-import { runPrReview } from './pr.ts'
+import { getGitHubAppClient, runPrReview } from './pr.ts'
 import { formatChannelShortLabel, inspectLocalQuota, type ReviewChannelId } from './quota.ts'
 import { extractPriorFindingsFromComment } from './render.ts'
 import type { DevilBackend, DevilMode, DevilReviewOptions, PrBackground, PriorFinding, ReviewLane } from './types.ts'
@@ -141,7 +141,8 @@ function printHelp(): void {
     '  devil-ci checks [--json]                                                      # 列出引擎内置的通用检查库（确定性 + AI）',
     '  devil-ci extract-priors --input <comment.md> --output <priors.json>',
     '  devil-ci quota [--json]                                                       # 查看本机实时额度与推荐通道',
-    '  devil-ci pr --repo <owner/repo> --pr <num> [--channel auto|agy-gemini|agy-claude|codex-local|openai-api] [--publish-status]',
+    '  devil-ci github-app-check --repo <owner/repo>                                 # 验证 GitHub App 私钥、安装授权与临时令牌换取',
+    '  devil-ci pr --repo <owner/repo> --pr <num> [--channel auto|agy-gemini|agy-claude|codex-local|openai-api] [--publish-status] [--auto-merge]',
     '  devil-ci feishu-send-approval --repo <owner/repo> --pr <num> (--chat-id <oc_xxx> | --user-id <ou_xxx>) [--profile <name>]',
     '  devil-ci feishu-bridge --repos <owner/repo,...> (--chat-id <oc_xxx> | --user-id <ou_xxx>) [--approver <ou_xxx>] [--profile <name>]',
     '  devil-ci feishu-install-service --repos <owner/repo,...> (--chat-id <oc_xxx> | --user-id <ou_xxx>) [--approver <ou_xxx>] [--profile <name>]',
@@ -216,6 +217,36 @@ async function main(): Promise<void> {
     return
   }
 
+  if (command === 'github-app-check') {
+    const repo = strFlag(flags, 'repo')
+    if (!repo) {
+      process.stderr.write('github-app-check 需要 --repo <owner/repo>\n')
+      process.exitCode = 2
+      return
+    }
+    try {
+      const client = getGitHubAppClient()
+      if (!client) {
+        process.stderr.write('未配置 DEVIL_CI_GITHUB_APP_ID（当前回退为本机 gh CLI 模式）\n')
+        process.exitCode = 1
+        return
+      }
+      const token = await client.getInstallationToken(repo)
+      const repoInfo = await client.repoRequest<{ full_name: string; private: boolean; permissions?: Record<string, boolean> }>(
+        repo,
+        'GET',
+        `/repos/${repo}`,
+      )
+      process.stdout.write(
+        `[devil-ci:github-app] OK app_id=${client.appId} repo=${repoInfo.full_name} private=${repoInfo.private} token_prefix=${token.slice(0, 8)}***\n`,
+      )
+    } catch (err: unknown) {
+      process.stderr.write(`[devil-ci:github-app] FAILED: ${err instanceof Error ? err.message : String(err)}\n`)
+      process.exitCode = 2
+    }
+    return
+  }
+
   if (command === 'pr') {
     const repo = strFlag(flags, 'repo')
     const prNumber = numFlag(flags, 'pr')
@@ -238,6 +269,7 @@ async function main(): Promise<void> {
         channel: rawChannel,
         mode: strFlag(flags, 'mode') === 'strict' ? 'strict' : 'nightmare',
         publishStatus: flags['publish-status'] === true,
+        autoMerge: flags['auto-merge'] === true,
         statusContext: strFlag(flags, 'status-context'),
         concurrency: numFlag(flags, 'concurrency'),
         timeoutMs: (numFlag(flags, 'timeout-sec') ?? 600) * 1000,
