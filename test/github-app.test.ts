@@ -11,6 +11,7 @@ import {
   GitHubAppClient,
   type CheckRunAnnotation,
 } from '../src/github-app.ts'
+import { isPendingApprovalCommit, mergePrDeterministic } from '../src/pr.ts'
 import type { DevilVerdict } from '../src/types.ts'
 
 function generateTestRsaKeypair() {
@@ -55,6 +56,9 @@ test('GitHubAppClient caches installation tokens, batches >50 Check Run annotati
     draft: boolean
     mergeable: boolean | null
     headSha: string
+    baseRef: string
+    baseSha: string
+    headRefLiveSha: string
     checkRuns: Array<{ name: string; status: string; conclusion: string | null }>
     statuses: Array<{ context: string; state: string }>
   } = {
@@ -62,6 +66,9 @@ test('GitHubAppClient caches installation tokens, batches >50 Check Run annotati
     draft: false,
     mergeable: true,
     headSha: 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa',
+    baseRef: 'main',
+    baseSha: '1111111111111111111111111111111111111111',
+    headRefLiveSha: 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa',
     checkRuns: [
       { name: '0a. Core & Audit', status: 'completed', conclusion: 'success' },
       { name: 'devil-ci / 6. Judge & Gate', status: 'completed', conclusion: 'success' },
@@ -114,8 +121,13 @@ test('GitHubAppClient caches installation tokens, batches >50 Check Run annotati
         mergeable: mockPrState.mergeable,
         title: 'feat: awesome change',
         head: { sha: mockPrState.headSha, ref: 'feat/awesome', repo: { full_name: 'example/demo' } },
-        base: { ref: 'main', repo: { full_name: 'example/demo' } },
+        base: { ref: mockPrState.baseRef, sha: mockPrState.baseSha, repo: { full_name: 'example/demo' } },
       }))
+      return
+    }
+    if (req.method === 'GET' && url.startsWith('/repos/example/demo/git/ref/heads/')) {
+      res.writeHead(200, { 'Content-Type': 'application/json' })
+      res.end(JSON.stringify({ object: { sha: mockPrState.headRefLiveSha } }))
       return
     }
     if (req.method === 'GET' && url.startsWith('/repos/example/demo/commits/') && url.includes('/check-runs')) {
@@ -260,15 +272,63 @@ test('GitHubAppClient caches installation tokens, batches >50 Check Run annotati
     assert.equal(blockedByFailedSelf.merged, false)
     assert.match(blockedByFailedSelf.message, /devil/)
 
-    // 4. Positive path: all green (with only self-hosted 'devil' job in_progress) -> atomic CAS merge + branch deleted!
+    // 3e. Target branch (base.ref) changed during review while headSha stayed identical -> MUST refuse merge!
+    mockPrState.statuses = [{ context: 'devil-ci / 6. Judge & Gate', state: 'success' }]
+    mockPrState.checkRuns = [{ name: '0a. Core & Audit', status: 'completed', conclusion: 'success' }]
+    mockPrState.baseRef = 'release'
+    const baseRefChanged = await client.deterministicMergePr({
+      repo: 'example/demo',
+      prNumber: 42,
+      expectedHeadSha: mockPrState.headSha,
+      expectedBaseRef: 'main',
+      expectedBaseSha: mockPrState.baseSha,
+    })
+    assert.equal(baseRefChanged.merged, false)
+    assert.match(baseRefChanged.message, /目标分支已变更/)
+    mockPrState.baseRef = 'main'
+
+    // 3f. Target branch base SHA advanced during review -> MUST refuse merge!
+    const baseShaChanged = await client.deterministicMergePr({
+      repo: 'example/demo',
+      prNumber: 42,
+      expectedHeadSha: mockPrState.headSha,
+      expectedBaseRef: 'main',
+      expectedBaseSha: '9999999999999999999999999999999999999999',
+    })
+    assert.equal(baseShaChanged.merged, false)
+    assert.match(baseShaChanged.message, /目标分支基线已推进/)
+
+    // 4a. Post-merge branch deletion safety: if source branch advanced to newer commit B after merge,
+    // branch MUST be preserved (DELETE never called)!
     mockPrState.checkRuns = [
       { name: '0a. Core & Audit', status: 'completed', conclusion: 'success' },
       { name: 'devil', status: 'in_progress', conclusion: null },
     ]
+    mockPrState.headRefLiveSha = 'dddddddddddddddddddddddddddddddddddddddd'
+    deletedBranchRef = null
+    const mergedPreservingBranch = await client.deterministicMergePr({
+      repo: 'example/demo',
+      prNumber: 42,
+      expectedHeadSha: mockPrState.headSha,
+      expectedBaseRef: 'main',
+      expectedBaseSha: mockPrState.baseSha,
+      method: 'squash',
+      deleteBranch: true,
+      ignoreInProgressCheckNames: ['devil'],
+    })
+    assert.equal(mergedPreservingBranch.merged, true)
+    assert.equal(mergedPreservingBranch.branchDeleted, false)
+    assert.equal(deletedBranchRef, null)
+    assert.match(mergedPreservingBranch.message, /已保留未合入提交/)
+
+    // 4b. Positive path: all green + branch still at expectedHeadSha -> atomic CAS merge + branch deleted!
+    mockPrState.headRefLiveSha = mockPrState.headSha
     const merged = await client.deterministicMergePr({
       repo: 'example/demo',
       prNumber: 42,
       expectedHeadSha: mockPrState.headSha,
+      expectedBaseRef: 'main',
+      expectedBaseSha: mockPrState.baseSha,
       method: 'squash',
       deleteBranch: true,
       ignoreInProgressCheckNames: ['devil'],
@@ -460,4 +520,63 @@ test('buildAnnotationsFromVerdict maps P0/P1 to failure, P2 to warning, P3 to no
   }))
   assert.match(mergeCard, /starcloud-devil-ci\[bot\]/)
   assert.match(mergeCard, /Merged/)
+})
+
+test('isPendingApprovalCommit ignores active self-hosted runs and mergePrDeterministic enforces requireGitHubApp', async () => {
+  const accepted = new Set(['devil-ci / 6. Judge & Gate', 'devil-ci/review'])
+
+  // 1. Genuine feishu-approval pending status with no devil-ci check runs -> true
+  assert.equal(
+    isPendingApprovalCommit({
+      statuses: [{ context: 'devil-ci / 6. Judge & Gate', state: 'pending', description: 'Base tests passed; awaiting Feishu approval' }],
+      checkRuns: [{ name: '0a. Core & Audit', status: 'completed', conclusion: 'success', app: { slug: 'github-actions' } }],
+      acceptedContexts: accepted,
+    }),
+    true,
+  )
+
+  // 2. Self-hosted `Devil CI` job running on same commit -> MUST return false (prevents duplicate bridge trigger!)
+  assert.equal(
+    isPendingApprovalCommit({
+      statuses: [{ context: 'devil-ci / 6. Judge & Gate', state: 'pending', description: 'Base tests passed; awaiting Feishu approval' }],
+      checkRuns: [{ name: 'Devil CI', status: 'in_progress', conclusion: null, app: { slug: 'github-actions' } }],
+      acceptedContexts: accepted,
+    }),
+    false,
+  )
+
+  // 3. Active `devil-ci / *` Check Run or in-flight status description -> MUST return false
+  assert.equal(
+    isPendingApprovalCommit({
+      statuses: [{ context: 'devil-ci / 6. Judge & Gate', state: 'pending', description: 'Waiting for 12 step(s)...' }],
+      checkRuns: [],
+      acceptedContexts: accepted,
+    }),
+    false,
+  )
+  assert.equal(
+    isPendingApprovalCommit({
+      statuses: [{ context: 'devil-ci / 6. Judge & Gate', state: 'pending', description: 'Pending' }],
+      checkRuns: [{ name: 'devil-ci / 1. Plan', status: 'completed', conclusion: 'success', app: { slug: 'starcloud-devil-ci' } }],
+      acceptedContexts: accepted,
+    }),
+    false,
+  )
+
+  // 4. requireGitHubApp refuses fallback to personal gh CLI when no GitHub App config is present
+  const prevAppId = process.env.DEVIL_CI_GITHUB_APP_ID
+  delete process.env.DEVIL_CI_GITHUB_APP_ID
+  try {
+    const res = await mergePrDeterministic({
+      repo: 'example/demo',
+      prNumber: 42,
+      expectedHeadSha: 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa',
+      requireGitHubApp: true,
+      stateDir: `/tmp/devil-ci-no-app-${Date.now()}`,
+    })
+    assert.equal(res.merged, false)
+    assert.match(res.message, /github_app_required/)
+  } finally {
+    if (prevAppId !== undefined) process.env.DEVIL_CI_GITHUB_APP_ID = prevAppId
+  }
 })
