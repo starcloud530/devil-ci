@@ -1,5 +1,5 @@
 import { spawn } from 'node:child_process'
-import { mkdir, writeFile } from 'node:fs/promises'
+import { copyFile, mkdir, writeFile } from 'node:fs/promises'
 import { dirname, join, resolve } from 'node:path'
 
 import { redactSecrets } from './codex.ts'
@@ -23,6 +23,7 @@ export type AgyExecOptions = {
   timeoutMs: number
   label: string
   submitTicket?: SubmitTicket
+  disableInternalRetry?: boolean
   extraEnv?: Record<string, string>
 }
 
@@ -61,6 +62,7 @@ function parseAgyEnvelope(stdout: string): {
   response?: string
   structured_output?: unknown
   error?: string
+  denied_actions?: Array<{ action?: string; display_name?: string; tool?: string; command?: string }>
   usage?: {
     input_tokens?: number
     output_tokens?: number
@@ -172,8 +174,16 @@ export async function runAgyReadOnly(options: AgyExecOptions): Promise<AgyExecRe
     DEVIL_CI_LABEL: options.label,
   }
 
-  const maxAttempts = useMcpSubmit ? 1 : 2
+  const maxAttempts = (useMcpSubmit || options.disableInternalRetry) ? 1 : 2
   let lastError: Error | null = null
+
+  const preserveFailureLogs = async () => {
+    const evidenceDir = dirname(resolve(options.outputJsonPath))
+    await Promise.all([
+      copyFile(stdoutPath, join(evidenceDir, `${options.label}.failed.stdout.log`)).catch(() => {}),
+      copyFile(stderrPath, join(evidenceDir, `${options.label}.failed.stderr.log`)).catch(() => {}),
+    ])
+  }
 
   for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
     let { code, stdout, stderr, timedOut } = await spawnWithTimeout(
@@ -231,6 +241,7 @@ export async function runAgyReadOnly(options: AgyExecOptions): Promise<AgyExecRe
     }
 
     if (timedOut) {
+      await preserveFailureLogs()
       if (options.submitTicket) {
         const diag = await formatSubmissionFailureDiagnostics(
           options.submitTicket.error_json_path,
@@ -242,6 +253,7 @@ export async function runAgyReadOnly(options: AgyExecOptions): Promise<AgyExecRe
       throw new Error(`agy_timeout: ${options.label} 超时 (${timeoutSec}s)`)
     }
     if (code !== 0) {
+      await preserveFailureLogs()
       const detail = redactSecrets(stderr || stdout, secrets).trim().slice(-600)
       const fallback = `agy_failed: ${options.label} 退出码 ${code}${detail ? ` | ${detail}` : ''}`
       if (options.submitTicket) {
@@ -255,6 +267,7 @@ export async function runAgyReadOnly(options: AgyExecOptions): Promise<AgyExecRe
       envelope = parseAgyEnvelope(stdout)
     } catch (err: unknown) {
       if (options.submitTicket) {
+        await preserveFailureLogs()
         const fallback = err instanceof Error ? err.message : String(err)
         throw new Error(await formatSubmissionFailureDiagnostics(options.submitTicket.error_json_path, options.label, fallback))
       }
@@ -263,10 +276,12 @@ export async function runAgyReadOnly(options: AgyExecOptions): Promise<AgyExecRe
         await new Promise((r) => setTimeout(r, 1500))
         continue
       }
+      await preserveFailureLogs()
       throw lastError
     }
 
     if (envelope.status && envelope.status !== 'SUCCESS') {
+      await preserveFailureLogs()
       const detail = redactSecrets(String(envelope.error ?? envelope.response ?? ''), secrets).slice(-500)
       const fallback = `agy_status_${envelope.status}: ${options.label}${detail ? ` | ${detail}` : ''}`
       if (options.submitTicket) {
@@ -279,22 +294,34 @@ export async function runAgyReadOnly(options: AgyExecOptions): Promise<AgyExecRe
     if (options.submitTicket) {
       const diag = await formatSubmissionFailureDiagnostics(options.submitTicket.error_json_path, options.label, '')
       if (diag) {
+        await preserveFailureLogs()
         throw new Error(diag)
       }
     }
 
+    const deniedList = Array.isArray(envelope.denied_actions) ? envelope.denied_actions : []
+    const deniedSummary = deniedList.length > 0
+      ? `denied_actions=${JSON.stringify(deniedList.slice(0, 5))}`
+      : ''
+    const stderrHint = redactSecrets(stderr, secrets).trim().slice(-320)
+    const extraDiag = [deniedSummary, stderrHint ? `stderr=${stderrHint}` : ''].filter(Boolean).join(' | ')
+
     let parsed: unknown = envelope.structured_output
     if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
       if (typeof envelope.response !== 'string' || !envelope.response.trim()) {
+        const prefix = deniedList.length > 0
+          ? 'agy_denied_actions'
+          : useMcpSubmit
+            ? 'agy_missing_submission'
+            : 'agy_missing_output'
         lastError = new Error(
-          useMcpSubmit
-            ? `agy_missing_submission: ${options.label} 未调用 submit_report 提交报告，且未返回有效 JSON response`
-            : `agy_missing_output: ${options.label} 未返回 structured_output 或 JSON response`,
+          `${prefix}: ${options.label} 未调用 submit_report 提交报告，且未返回有效 JSON response${extraDiag ? ` (${extraDiag})` : ''}`,
         )
         if (attempt < maxAttempts) {
           await new Promise((r) => setTimeout(r, 1500))
           continue
         }
+        await preserveFailureLogs()
         throw lastError
       }
       try {
@@ -302,13 +329,14 @@ export async function runAgyReadOnly(options: AgyExecOptions): Promise<AgyExecRe
       } catch (err: unknown) {
         lastError = new Error(
           useMcpSubmit
-            ? `agy_missing_submission: ${options.label} 未调用 submit_report 且文本回复非合法 JSON (${err instanceof Error ? err.message : String(err)})`
+            ? `agy_missing_submission: ${options.label} 未调用 submit_report 且文本回复非合法 JSON (${err instanceof Error ? err.message : String(err)})${extraDiag ? ` | ${extraDiag}` : ''}`
             : `agy_invalid_json: ${options.label} 输出不是合法 JSON (${err instanceof Error ? err.message : String(err)})`,
         )
         if (attempt < maxAttempts) {
           await new Promise((r) => setTimeout(r, 1500))
           continue
         }
+        await preserveFailureLogs()
         throw lastError
       }
     }
@@ -319,6 +347,7 @@ export async function runAgyReadOnly(options: AgyExecOptions): Promise<AgyExecRe
         await new Promise((r) => setTimeout(r, 1500))
         continue
       }
+      await preserveFailureLogs()
       throw lastError
     }
 

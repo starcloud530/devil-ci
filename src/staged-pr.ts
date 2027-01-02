@@ -1,5 +1,5 @@
 import { randomBytes } from 'node:crypto'
-import { appendFile, mkdir, readFile, rename, rm, writeFile } from 'node:fs/promises'
+import { appendFile, mkdir, readdir, readFile, rename, rm, stat, writeFile } from 'node:fs/promises'
 import { dirname, join, resolve } from 'node:path'
 
 import { isHybridBuiltin } from './builtin-checks.ts'
@@ -17,6 +17,7 @@ import {
 import { patchFeishuMessageCard, sendFeishuCard, type FeishuTarget } from './feishu-bridge.ts'
 import {
   buildApprovalCard,
+  buildErrorCard,
   buildResultCard,
   buildRunningCard,
   type RunningStageProgress,
@@ -37,6 +38,7 @@ import {
   fetchPrMetadata,
   getGitHubAppClient,
   mergePrDeterministic,
+  parseCheckNameList,
   publishCommitStatus,
   publishPrComment,
   STAGE_STATUS_CONTEXTS,
@@ -146,6 +148,33 @@ export type StagedSessionState = {
   pre_adjudications: Record<string, JudgeAdjudication>
   pre_judge_usages: TokenUsage[]
   fail_fast_stopped_stage: string | null
+  recheck_result?: {
+    verdict: DevilVerdict
+    report_path: string
+    comment_url?: string
+    check_run_url?: string
+    judge_duration_ms: number
+  }
+  merge_result?: DeterministicMergeResult
+  merged_at?: string
+}
+
+async function pruneStaleSessions(stateDir: string, maxAgeMs = 24 * 60 * 60 * 1000): Promise<void> {
+  const sessionsRoot = join(stateDir, 'sessions')
+  const entries = await readdir(sessionsRoot, { withFileTypes: true }).catch(() => [])
+  const now = Date.now()
+  for (const entry of entries) {
+    if (!entry.isDirectory()) continue
+    const full = join(sessionsRoot, entry.name)
+    try {
+      const info = await stat(full)
+      if (now - info.mtimeMs > maxAgeMs) {
+        await rm(full, { recursive: true, force: true }).catch(() => {})
+      }
+    } catch {
+      continue
+    }
+  }
 }
 
 function resolveSessionPath(sessionId: string, stateDir: string): { sessionDir: string; sessionFile: string } {
@@ -358,6 +387,7 @@ export async function runPrPlanSession(options: {
   }
 
   const bareRepoPath = await ensureBareRepoCache(pr.repo, pr.baseSha, pr.headSha, stateDir, appClient)
+  await pruneStaleSessions(stateDir).catch(() => {})
   const { sessionDir, sessionFile } = resolveSessionPath(options.sessionId, stateDir)
   await rm(sessionDir, { recursive: true, force: true }).catch(() => {})
   const outputDir = join(sessionDir, 'output')
@@ -626,12 +656,20 @@ export async function runPrPlanSession(options: {
 
     await atomicWriteSession(sessionFile, sessionState)
 
-    // Write GitHub Actions outputs if requested
+    // Write GitHub Actions outputs if requested (both unified stages_matrix JSON and legacy has_stage_1..6)
     const ghOut = options.githubOutputPath ?? process.env.GITHUB_OUTPUT
     if (ghOut) {
+      const stagesMatrix = stages.map((st) => ({
+        index: st.index,
+        id: st.id,
+        name: st.name,
+      }))
       const lines = [
         `session_id=${options.sessionId}`,
         `stage_count=${stages.length}`,
+        `has_stages=${stages.length > 0 ? 'true' : 'false'}`,
+        `stages_matrix=${JSON.stringify(stagesMatrix)}`,
+        `auto_merge=${mergePolicy.auto ? 'true' : 'false'}`,
         `channel_label=${resolution.label}`,
         `judge_name=${judgeName}`,
       ]
@@ -933,15 +971,17 @@ export async function runPrStageSession(options: {
   }
 }
 
-export async function runPrJudgeSession(options: {
+/**
+ * Decoupled Step 5 (`Recheck`): independent Layer 2 adjudication, PR review comment,
+ * GitHub Check Run inline annotations, and commit status gate (does NOT merge or send Card 2).
+ */
+export async function runPrRecheckSession(options: {
   sessionId: string
   stateDir?: string
-  ignoreSelfCheck?: string
 }): Promise<{
   verdict: DevilVerdict
   commentUrl?: string
   checkRunUrl?: string
-  mergeResult?: DeterministicMergeResult
   reportPath: string
 }> {
   const stateDir = options.stateDir ?? defaultStateDir()
@@ -952,7 +992,7 @@ export async function runPrJudgeSession(options: {
   const judgeProg = state.stage_progress.find((p) => p.id === 'judge')
   if (judgeProg) {
     judgeProg.status = 'running'
-    judgeProg.detail = '汇总裁决与门禁校验中'
+    judgeProg.detail = '二审终裁与批注发布中'
   }
   await atomicWriteSession(sessionFile, state)
   await syncFeishuProgressCard(state)
@@ -990,157 +1030,259 @@ export async function runPrJudgeSession(options: {
     }
   }
 
-  let verdict: DevilVerdict
-  try {
-    verdict = await runJudgeAndFinalize({
-      started: state.started_ms,
-      outputDir: state.output_dir,
-      workRoot: state.work_root,
-      evidenceDir: state.evidence_dir,
-      workspace: workspaceStub,
-      envCtx,
-      options: reviewOptions,
-      laneRecords: state.lane_records,
-      errors: state.errors,
-      pipelinePath: state.pipeline_path,
-      failFastStoppedStage: state.fail_fast_stopped_stage,
-      judgeName: state.judge_name,
-      commitTimelineSummary: state.commit_timeline_summary,
-      preAdjudications: preAdjMap,
-      preJudgeUsages: state.pre_judge_usages,
-    })
+  const verdict = await runJudgeAndFinalize({
+    started: state.started_ms,
+    outputDir: state.output_dir,
+    workRoot: state.work_root,
+    evidenceDir: state.evidence_dir,
+    workspace: workspaceStub,
+    envCtx,
+    options: reviewOptions,
+    laneRecords: state.lane_records,
+    errors: state.errors,
+    pipelinePath: state.pipeline_path,
+    failFastStoppedStage: state.fail_fast_stopped_stage,
+    judgeName: state.judge_name,
+    commitTimelineSummary: state.commit_timeline_summary,
+    preAdjudications: preAdjMap,
+    preJudgeUsages: state.pre_judge_usages,
+  })
 
-    const judgeDurationMs = Date.now() - judgeStarted
-    const reportPath = join(state.output_dir, 'summary.md')
-    const reportMarkdown = await readFile(reportPath, 'utf8')
+  const judgeDurationMs = Date.now() - judgeStarted
+  const reportPath = join(state.output_dir, 'summary.md')
+  const reportMarkdown = await readFile(reportPath, 'utf8')
 
-    const hitRateLimit = verdict.errors.some((e) => /429|rate.?limit|quota/i.test(e))
-    await recordChannelRun({
-      channel: state.resolution.channel,
-      estimatedCostUsd: verdict.total_usage.estimated_cost_usd,
-      rateLimited: hitRateLimit,
-      ledgerPath,
-    })
+  const hitRateLimit = verdict.errors.some((e) => /429|rate.?limit|quota/i.test(e))
+  await recordChannelRun({
+    channel: state.resolution.channel,
+    estimatedCostUsd: verdict.total_usage.estimated_cost_usd,
+    rateLimited: hitRateLimit,
+    ledgerPath,
+  })
 
-    const appClient = getGitHubAppClient(stateDir)
-    let commentUrl: string | undefined
-    let checkRunUrl: string | undefined
+  const appClient = getGitHubAppClient(stateDir)
+  let commentUrl: string | undefined
+  let checkRunUrl: string | undefined
 
-    if (state.publish_status) {
-      const roundNum = state.existing_comment_rounds + 1
-      const headerNote = `> 第 **${roundNum}** 轮魔鬼审阅 · 提交 \`${state.pr.headSha.slice(0, 7)}\` · 引擎：**${state.resolution.label}**（${state.trigger_label}）\n\n`
-      commentUrl = await publishPrComment(state.pr.repo, state.pr.number, headerNote + reportMarkdown, stateDir)
-      const statusState: 'success' | 'failure' | 'error' = verdict.conclusion === 'pass'
-        ? 'success'
-        : verdict.conclusion === 'blocked'
-          ? 'failure'
-          : 'error'
-      const desc = verdict.conclusion === 'pass'
-        ? `Devil CI passed via ${state.resolution.label}`
-        : verdict.conclusion === 'blocked'
-          ? `Devil CI blocked: ${verdict.blocking_findings.length} blocking finding(s)`
-          : `Devil CI error (${verdict.errors.length} error(s))`
+  if (state.publish_status) {
+    const roundNum = state.existing_comment_rounds + 1
+    const headerNote = `> 第 **${roundNum}** 轮魔鬼审阅 · 提交 \`${state.pr.headSha.slice(0, 7)}\` · 引擎：**${state.resolution.label}**（${state.trigger_label}）\n\n`
+    commentUrl = await publishPrComment(state.pr.repo, state.pr.number, headerNote + reportMarkdown, stateDir)
+    const statusState: 'success' | 'failure' | 'error' = verdict.conclusion === 'pass'
+      ? 'success'
+      : verdict.conclusion === 'blocked'
+        ? 'failure'
+        : 'error'
+    const desc = verdict.conclusion === 'pass'
+      ? `Devil CI passed via ${state.resolution.label}`
+      : verdict.conclusion === 'blocked'
+        ? `Devil CI blocked: ${verdict.blocking_findings.length} blocking finding(s)`
+        : `Devil CI error (${verdict.errors.length} error(s))`
 
-      if (appClient) {
-        try {
-          const annotations = buildAnnotationsFromVerdict(verdict)
-          const checkConclusion = verdict.conclusion === 'pass'
-            ? 'success'
-            : verdict.conclusion === 'blocked'
-              ? 'failure'
-              : 'action_required'
-          const cr = await appClient.upsertCheckRun({
-            repo: state.pr.repo,
-            name: state.active_judge_context,
-            headSha: state.pr.headSha,
-            checkRunId: state.check_run_ids[state.active_judge_context],
-            status: 'completed',
-            conclusion: checkConclusion,
-            detailsUrl: commentUrl,
-            title: desc,
-            summary: reportMarkdown,
-            annotations,
-          })
-          state.check_run_ids[state.active_judge_context] = cr.id
-          checkRunUrl = cr.htmlUrl
-        } catch {
-          // Non-fatal
-        }
+    if (appClient) {
+      try {
+        const annotations = buildAnnotationsFromVerdict(verdict)
+        const checkConclusion = verdict.conclusion === 'pass'
+          ? 'success'
+          : verdict.conclusion === 'blocked'
+            ? 'failure'
+            : 'action_required'
+        const cr = await appClient.upsertCheckRun({
+          repo: state.pr.repo,
+          name: state.active_judge_context,
+          headSha: state.pr.headSha,
+          checkRunId: state.check_run_ids[state.active_judge_context],
+          status: 'completed',
+          conclusion: checkConclusion,
+          detailsUrl: commentUrl,
+          title: desc,
+          summary: reportMarkdown,
+          annotations,
+        })
+        state.check_run_ids[state.active_judge_context] = cr.id
+        checkRunUrl = cr.htmlUrl
+      } catch {
+        // Non-fatal
       }
+    }
 
+    await publishCommitStatus({
+      repo: state.pr.repo,
+      sha: state.pr.headSha,
+      state: statusState,
+      description: desc,
+      context: state.active_judge_context,
+      targetUrl: checkRunUrl ?? commentUrl,
+      stateDir,
+    })
+    if (state.active_judge_context !== state.gate_context) {
       await publishCommitStatus({
         repo: state.pr.repo,
         sha: state.pr.headSha,
         state: statusState,
         description: desc,
-        context: state.active_judge_context,
+        context: state.gate_context,
         targetUrl: checkRunUrl ?? commentUrl,
         stateDir,
       })
-      if (state.active_judge_context !== state.gate_context) {
-        await publishCommitStatus({
-          repo: state.pr.repo,
-          sha: state.pr.headSha,
-          state: statusState,
-          description: desc,
-          context: state.gate_context,
-          targetUrl: checkRunUrl ?? commentUrl,
-          stateDir,
-        })
+    }
+  }
+
+  state.recheck_result = {
+    verdict,
+    report_path: reportPath,
+    comment_url: commentUrl,
+    check_run_url: checkRunUrl,
+    judge_duration_ms: judgeDurationMs,
+  }
+  if (judgeProg) {
+    judgeProg.status = verdict.conclusion === 'pass' ? 'passed' : verdict.conclusion === 'blocked' ? 'blocked' : 'error'
+    judgeProg.durationMs = judgeDurationMs
+    judgeProg.detail = verdict.conclusion === 'pass'
+      ? '二审放行'
+      : verdict.conclusion === 'blocked'
+        ? `${verdict.blocking_findings.length} 阻断`
+        : `${verdict.errors.length} 异常`
+  }
+  await atomicWriteSession(sessionFile, state)
+  await syncFeishuProgressCard(state)
+
+  return { verdict, commentUrl, checkRunUrl, reportPath }
+}
+
+/**
+ * Decoupled Step 6 (`Auto Merge`): deterministic host-side merge triggered ONLY when Recheck passed
+ * and base-locked `merge.auto == true`. Supports comma-separated `ignoreSelfCheck` (e.g. "Auto Merge,Report").
+ */
+export async function runPrMergeSession(options: {
+  sessionId: string
+  stateDir?: string
+  ignoreSelfCheck?: string
+}): Promise<{
+  skipped: boolean
+  mergeResult?: DeterministicMergeResult
+  mergedAt?: string
+}> {
+  const stateDir = options.stateDir ?? defaultStateDir()
+  const { state, sessionFile } = await readSessionState(options.sessionId, stateDir)
+  const recheck = state.recheck_result
+  const shouldAutoMerge = state.auto_merge_flag || state.merge_policy.auto
+
+  if (!shouldAutoMerge) {
+    return { skipped: true }
+  }
+  if (
+    !recheck
+    || recheck.verdict.conclusion !== 'pass'
+    || recheck.verdict.errors.length > 0
+    || recheck.verdict.blocking_findings.length > 0
+    || recheck.verdict.unresolved_prior_ids.length > 0
+  ) {
+    const refused: DeterministicMergeResult = {
+      merged: false,
+      message: 'Recheck 未放行或存在阻断/未结旧债，拒绝自动合并。',
+      actor: state.auth_mode,
+    }
+    state.merge_result = refused
+    await atomicWriteSession(sessionFile, state)
+    return { skipped: false, mergeResult: refused }
+  }
+
+  const ignoreRaw = options.ignoreSelfCheck?.trim()
+    || state.ignore_self_check?.trim()
+    || process.env.DEVIL_CI_SELF_CHECK_NAME?.trim()
+    || 'Auto Merge,Report'
+
+  let mergeResult: DeterministicMergeResult
+  let mergedAt: string | undefined
+  try {
+    mergeResult = await mergePrDeterministic({
+      repo: state.pr.repo,
+      prNumber: state.pr.number,
+      expectedHeadSha: state.pr.headSha,
+      expectedBaseRef: state.pr.baseRefName,
+      expectedBaseSha: state.pr.baseSha,
+      method: state.merge_policy.method,
+      deleteBranch: state.merge_policy.deleteBranch,
+      requireGitHubApp: state.require_github_app,
+      ignoreInProgressCheckNames: parseCheckNameList(ignoreRaw),
+      stateDir,
+    })
+    if (mergeResult.merged) mergedAt = new Date().toISOString()
+  } catch (err: unknown) {
+    mergeResult = {
+      merged: false,
+      message: `自动合并异常：${err instanceof Error ? err.message : String(err)}`,
+      actor: state.auth_mode,
+    }
+  }
+
+  state.merge_result = mergeResult
+  state.merged_at = mergedAt
+  await atomicWriteSession(sessionFile, state)
+  return { skipped: false, mergeResult, mergedAt }
+}
+
+/**
+ * Decoupled Step 7 (`Report`): ALWAYS finalizes Feishu Card 1, pushes final crush-services-grade
+ * Feishu Card 2 (including Auto Merge provenance if merged), and cleans up temporary worktree.
+ */
+export async function runPrReportSession(options: {
+  sessionId: string
+  stateDir?: string
+  githubCiResult?: string
+  ignoreSelfCheck?: string
+}): Promise<{
+  sentFeishu: boolean
+  conclusion: string
+}> {
+  const stateDir = options.stateDir ?? defaultStateDir()
+  const ledgerPath = join(stateDir, 'quota-ledger.json')
+  const { state } = await readSessionState(options.sessionId, stateDir)
+
+  try {
+    const recheck = state.recheck_result
+    const mergeResult = state.merge_result
+    const mergedAt = state.merged_at
+    const ignoreRaw = options.ignoreSelfCheck?.trim() || state.ignore_self_check?.trim()
+
+    // Early abort before Recheck (e.g. GitHub CI unit tests failed)
+    if (!recheck) {
+      const reason = options.githubCiResult && options.githubCiResult !== 'success'
+        ? `GitHub CI 基础门禁未通过（${options.githubCiResult}），已跳过 Devil CI AI 审阅`
+        : '流程在 Recheck 前终止，未生成二审裁决'
+      await syncFeishuProgressCard(state, {
+        title: `❌ PR #${state.pr.number} Base CI Failed · ${state.pr.repo.split('/').pop()}`,
+        template: 'red',
+      })
+      if (state.feishu_target) {
+        await sendFeishuCard({
+          target: state.feishu_target,
+          larkProfile: state.feishu_profile,
+          card: buildErrorCard({
+            repo: state.pr.repo,
+            prNumber: state.pr.number,
+            headSha: state.pr.headSha,
+            channelLabel: state.resolution.label,
+            errorMessage: reason,
+            actionsRunUrl: state.actions_run_url,
+          }),
+        }).catch(() => {})
       }
+      return { sentFeishu: Boolean(state.feishu_target), conclusion: 'base_ci_failed' }
     }
 
-    let mergeResult: DeterministicMergeResult | undefined
-    let mergedAt: string | undefined
-    const shouldAutoMerge = state.auto_merge_flag || state.merge_policy.auto
-    const ignoreSelfCheckName = options.ignoreSelfCheck?.trim()
-      || state.ignore_self_check?.trim()
-      || process.env.DEVIL_CI_SELF_CHECK_NAME?.trim()
-      || undefined
-
-    if (
-      shouldAutoMerge
-      && verdict.conclusion === 'pass'
-      && verdict.errors.length === 0
-      && verdict.blocking_findings.length === 0
-      && verdict.unresolved_prior_ids.length === 0
-    ) {
-      try {
-        mergeResult = await mergePrDeterministic({
-          repo: state.pr.repo,
-          prNumber: state.pr.number,
-          expectedHeadSha: state.pr.headSha,
-          expectedBaseRef: state.pr.baseRefName,
-          expectedBaseSha: state.pr.baseSha,
-          method: state.merge_policy.method,
-          deleteBranch: state.merge_policy.deleteBranch,
-          requireGitHubApp: state.require_github_app,
-          ignoreInProgressCheckNames: ignoreSelfCheckName ? [ignoreSelfCheckName] : undefined,
-          stateDir,
-        })
-        if (mergeResult.merged) mergedAt = new Date().toISOString()
-      } catch (err: unknown) {
-        mergeResult = {
-          merged: false,
-          message: `自动合并异常：${err instanceof Error ? err.message : String(err)}`,
-          actor: state.auth_mode,
-        }
-      }
+    const { verdict, comment_url: commentUrl, check_run_url: checkRunUrl, judge_duration_ms: judgeDurationMs } = recheck
+    const judgeProg = state.stage_progress.find((p) => p.id === 'judge')
+    if (judgeProg && verdict.conclusion === 'pass' && mergeResult?.merged) {
+      judgeProg.detail = '已自动合并'
     }
 
-    // Update Card 1 to completed summary & send Card 2 full report
-    if (judgeProg) {
-      judgeProg.status = verdict.conclusion === 'pass' ? 'passed' : verdict.conclusion === 'blocked' ? 'blocked' : 'error'
-      judgeProg.durationMs = judgeDurationMs
-      judgeProg.detail = verdict.conclusion === 'pass'
-        ? (mergeResult?.merged ? '已自动合并' : '全部放行')
-        : verdict.conclusion === 'blocked'
-          ? `${verdict.blocking_findings.length} 阻断`
-          : `${verdict.errors.length} 异常`
-    }
     await syncFeishuProgressCard(state, {
       title: verdict.conclusion === 'pass'
-        ? `✅ PR #${state.pr.number} Devil CI Completed · ${state.pr.repo.split('/').pop()}`
+        ? (mergeResult?.merged
+          ? `✅ PR #${state.pr.number} Merged · ${state.pr.repo.split('/').pop()}`
+          : `✅ PR #${state.pr.number} Devil CI Passed · ${state.pr.repo.split('/').pop()}`)
         : verdict.conclusion === 'blocked'
           ? `🛑 PR #${state.pr.number} Devil CI Blocked · ${state.pr.repo.split('/').pop()}`
           : `⚠️ PR #${state.pr.number} Devil CI Error · ${state.pr.repo.split('/').pop()}`,
@@ -1153,7 +1295,7 @@ export async function runPrJudgeSession(options: {
           repo: state.pr.repo,
           headSha: state.pr.headSha,
           stateDir,
-          ignoreSelfCheck: ignoreSelfCheckName,
+          ignoreSelfCheck: ignoreRaw,
         }),
         inspectLocalQuota({ ledgerPath }),
       ])
@@ -1243,9 +1385,46 @@ export async function runPrJudgeSession(options: {
       }).catch(() => {})
     }
 
-    return { verdict, commentUrl, checkRunUrl, mergeResult, reportPath }
+    return { sentFeishu: Boolean(state.feishu_target), conclusion: verdict.conclusion }
   } finally {
-    // Clean temporary worktree checkout while preserving summary.md & verdict.json
+    // Always clean temporary worktree checkout while preserving summary.md, verdict.json, and failed logs in evidence/.
     await rm(state.work_root, { recursive: true, force: true }).catch(() => {})
+  }
+}
+
+/**
+ * Backward-compatible combined finalizer: runs Recheck -> Auto Merge -> Report in sequence.
+ */
+export async function runPrJudgeSession(options: {
+  sessionId: string
+  stateDir?: string
+  ignoreSelfCheck?: string
+}): Promise<{
+  verdict: DevilVerdict
+  commentUrl?: string
+  checkRunUrl?: string
+  mergeResult?: DeterministicMergeResult
+  reportPath: string
+}> {
+  const recheck = await runPrRecheckSession({
+    sessionId: options.sessionId,
+    stateDir: options.stateDir,
+  })
+  const merge = await runPrMergeSession({
+    sessionId: options.sessionId,
+    stateDir: options.stateDir,
+    ignoreSelfCheck: options.ignoreSelfCheck,
+  })
+  await runPrReportSession({
+    sessionId: options.sessionId,
+    stateDir: options.stateDir,
+    ignoreSelfCheck: options.ignoreSelfCheck,
+  })
+  return {
+    verdict: recheck.verdict,
+    commentUrl: recheck.commentUrl,
+    checkRunUrl: recheck.checkRunUrl,
+    mergeResult: merge.mergeResult,
+    reportPath: recheck.reportPath,
   }
 }

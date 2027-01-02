@@ -48,6 +48,11 @@ export type SubmitTicket = {
   created_at: string
   expected: SubmitExpectedSpec
   history: SubmitAttemptRecord[]
+  prior_sessions?: Array<{
+    session: number
+    reason: string
+    history: SubmitAttemptRecord[]
+  }>
 }
 
 export type SubmitErrorArtifact = {
@@ -157,6 +162,31 @@ export async function cleanupSubmitTicket(ticketId: string, ticketDir?: string):
   } catch {
     // Non-fatal
   }
+}
+
+/**
+ * Resets a ticket's per-session attempt counter when the outer 3-attempt retry pool
+ * restarts a failed step in a fresh agent session, archiving prior attempt history.
+ */
+export async function resetSubmitTicketForRetry(
+  ticketId: string,
+  priorReason: string,
+  ticketDir?: string,
+): Promise<SubmitTicket | null> {
+  const ticket = await readSubmitTicket(ticketId, ticketDir)
+  if (!ticket || ticket.accepted) return ticket
+  const priorSessions = ticket.prior_sessions ?? []
+  priorSessions.push({
+    session: priorSessions.length + 1,
+    reason: priorReason.slice(0, 400),
+    history: ticket.history,
+  })
+  ticket.prior_sessions = priorSessions
+  ticket.attempts = 0
+  ticket.history = []
+  await atomicWriteJson(ticketPathFor(ticket.ticket_id, ticketDir), ticket)
+  await rm(ticket.error_json_path, { force: true }).catch(() => {})
+  return ticket
 }
 
 export async function handleSubmitReportCall(params: {

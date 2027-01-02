@@ -1,5 +1,5 @@
 import { spawn } from 'node:child_process'
-import { mkdir, readFile, writeFile } from 'node:fs/promises'
+import { copyFile, mkdir, readFile, writeFile } from 'node:fs/promises'
 import { homedir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
 
@@ -184,7 +184,16 @@ export async function runCodexReadOnly(options: CodexExecOptions): Promise<Codex
     }
   }
 
+  const preserveFailureLogs = async () => {
+    const evidenceDir = dirname(resolve(options.outputJsonPath))
+    await Promise.all([
+      copyFile(stdoutPath, join(evidenceDir, `${options.label}.failed.stdout.log`)).catch(() => {}),
+      copyFile(stderrPath, join(evidenceDir, `${options.label}.failed.stderr.log`)).catch(() => {}),
+    ])
+  }
+
   if (timedOut) {
+    await preserveFailureLogs()
     const fallback = `codex_timeout: ${options.label} 超时 (${Math.round(options.timeoutMs / 1000)}s)`
     if (options.submitTicket) {
       throw new Error(await formatSubmissionFailureDiagnostics(options.submitTicket.error_json_path, options.label, fallback))
@@ -192,6 +201,7 @@ export async function runCodexReadOnly(options: CodexExecOptions): Promise<Codex
     throw new Error(fallback)
   }
   if (code !== 0) {
+    await preserveFailureLogs()
     const jsonlError = extractCodexJsonlError(stdout)
     const detail = redactSecrets(jsonlError || stderr || stdout, secrets).trim().slice(-600)
     const fallback = `codex_failed: ${options.label} 退出码 ${code}${detail ? ` | ${detail}` : ''}`
@@ -204,6 +214,7 @@ export async function runCodexReadOnly(options: CodexExecOptions): Promise<Codex
   if (options.submitTicket) {
     const diag = await formatSubmissionFailureDiagnostics(options.submitTicket.error_json_path, options.label, '')
     if (diag) {
+      await preserveFailureLogs()
       throw new Error(diag)
     }
   }

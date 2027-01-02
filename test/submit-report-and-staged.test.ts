@@ -8,9 +8,15 @@ import test from 'node:test'
 import { fileURLToPath } from 'node:url'
 
 import { buildRunningCard } from '../src/feishu-cards.ts'
+import {
+  buildRetryContinuationNotice,
+  invokeReadOnlyReviewer,
+  isNonRetryableReviewerError,
+} from '../src/engine.ts'
 import { runGeminiReadOnlyAgent } from '../src/gemini-agent.ts'
 import { processMcpJsonRpcMessage } from '../src/mcp-submit.ts'
 import { runOpenAiReadOnlyAgent } from '../src/openai-agent.ts'
+import { parseCheckNameList } from '../src/pr.ts'
 import {
   cleanupSubmitTicket,
   createSubmitTicket,
@@ -498,4 +504,99 @@ test('buildRunningCard renders live per-stage progress rows for Feishu PATCH upd
   assert.match(json, /✅ \*\*Stage 1: Delivery\*\* — Passed · 38s/)
   assert.match(json, /🟡 \*\*Stage 2: Security\*\* — 审阅中\.\.\./)
   assert.match(json, /⚪ \*\*Stage 3: Bug\*\* — 排队中/)
+})
+
+test('shared 3-attempt retry pool recovers from missing_submission and denied_actions with continuation prompt, fails fast on non-retryable errors, and preserves failure logs', async () => {
+  assert.equal(isNonRetryableReviewerError('reviewer_modified_checkout: hacked'), true)
+  assert.equal(isNonRetryableReviewerError('openai_missing_key: missing'), true)
+  assert.equal(isNonRetryableReviewerError('OpenAI API HTTP 401: invalid key'), true)
+  assert.equal(isNonRetryableReviewerError('agy_missing_submission: did not call submit_report'), false)
+  assert.equal(isNonRetryableReviewerError('agy_denied_actions: denied_actions=[{"action":"bash"}]'), false)
+  assert.equal(isNonRetryableReviewerError('submit_attempts_exhausted: 5/5'), false)
+  assert.deepEqual(parseCheckNameList('Auto Merge, Report , '), ['Auto Merge', 'Report'])
+
+  const noticeMissing = buildRetryContinuationNotice({
+    attempt: 2,
+    maxAttempts: 3,
+    previousError: 'agy_missing_submission: 未调用 submit_report',
+    ticketId: 'tkt_abc12345',
+  })
+  assert.match(noticeMissing, /必须.*submit_report/)
+  assert.match(noticeMissing, /tkt_abc12345/)
+
+  const noticeDenied = buildRetryContinuationNotice({
+    attempt: 2,
+    maxAttempts: 3,
+    previousError: 'agy_denied_actions: denied_actions=[{"action":"command"}]',
+    ticketId: 'tkt_abc12345',
+  })
+  assert.match(noticeDenied, /不在只读白名单/)
+
+  const dir = await mkdtemp(join(tmpdir(), 'devil-retry-pool-'))
+  const counterFile = join(dir, 'count.txt')
+  const mockAgy = join(dir, 'mock-agy.mjs')
+  const prevBackoff = process.env.DEVIL_CI_RETRY_BACKOFF_MS
+  const prevDisableMcp = process.env.DEVIL_CI_DISABLE_MCP_SUBMIT
+  process.env.DEVIL_CI_RETRY_BACKOFF_MS = '10'
+  process.env.DEVIL_CI_DISABLE_MCP_SUBMIT = '1'
+
+  try {
+    // Attempt 1: returns denied_actions empty response; Attempt 2: verifies continuation prompt & returns valid JSON!
+    await writeFile(
+      mockAgy,
+      [
+        '#!/usr/bin/env node',
+        'import { readFileSync, writeFileSync, existsSync } from "node:fs";',
+        `const counterPath = ${JSON.stringify(counterFile)};`,
+        'const n = existsSync(counterPath) ? Number(readFileSync(counterPath, "utf8")) + 1 : 1;',
+        'writeFileSync(counterPath, String(n), "utf8");',
+        'const prompt = readFileSync(0, "utf8");',
+        'if (n === 1) {',
+        '  process.stderr.write("tool denied: command(python3)\\n");',
+        '  process.stdout.write(JSON.stringify({ status: "SUCCESS", response: "", denied_actions: [{ action: "command", display_name: "python3" }] }));',
+        '  process.exit(0);',
+        '}',
+        'if (!prompt.includes("第 2/3 次接续重试指令") || !prompt.includes("不在只读白名单")) {',
+        '  process.stderr.write("missing continuation notice\\n");',
+        '  process.exit(9);',
+        '}',
+        `process.stdout.write(JSON.stringify({ status: "SUCCESS", structured_output: ${JSON.stringify(validProsecutorPayload())}, usage: { input_tokens: 10, output_tokens: 5 } }));`,
+      ].join('\n'),
+      { encoding: 'utf8', mode: 0o755 },
+    )
+
+    const outJson = join(dir, 'evidence', 'step.report.json')
+    const res = await invokeReadOnlyReviewer({
+      options: {
+        repoPath: dir,
+        baseRef: 'HEAD',
+        headRef: 'HEAD',
+        outputDir: dir,
+        mode: 'nightmare',
+        backend: 'agy',
+        agyBinary: mockAgy,
+        maxStepRetries: 3,
+        timeoutMs: 10_000,
+      },
+      checkoutDir: dir,
+      workDir: join(dir, 'work', 'step'),
+      schemaPath: PROSECUTOR_SCHEMA,
+      outputJsonPath: outJson,
+      prompt: 'base prompt',
+      label: 'prosecutor-docs-audit-s0',
+      defaultBaseSha: 'a'.repeat(40),
+      defaultHeadSha: 'b'.repeat(40),
+    })
+    assert.equal((res.rawJson as { decision: string }).decision, 'pass')
+    assert.equal(Number(await readFile(counterFile, 'utf8')), 2)
+    // Verify attempt #1 failure stderr log was preserved into evidence/
+    const failedStderr = await readFile(join(dir, 'evidence', 'prosecutor-docs-audit-s0.failed.stderr.log'), 'utf8')
+    assert.match(failedStderr, /tool denied: command\(python3\)/)
+  } finally {
+    if (prevBackoff === undefined) delete process.env.DEVIL_CI_RETRY_BACKOFF_MS
+    else process.env.DEVIL_CI_RETRY_BACKOFF_MS = prevBackoff
+    if (prevDisableMcp === undefined) delete process.env.DEVIL_CI_DISABLE_MCP_SUBMIT
+    else process.env.DEVIL_CI_DISABLE_MCP_SUBMIT = prevDisableMcp
+    await rm(dir, { recursive: true, force: true })
+  }
 })

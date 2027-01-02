@@ -23,7 +23,14 @@ import { installSubmitMcpForAgy, runSubmitMcpServer } from './mcp-submit.ts'
 import { fetchBaseLockedMergePolicy, fetchPrMetadata, getGitHubAppClient, runPrReview } from './pr.ts'
 import { formatChannelShortLabel, inspectLocalQuota, type ReviewChannelId } from './quota.ts'
 import { extractPriorFindingsFromComment } from './render.ts'
-import { runPrJudgeSession, runPrPlanSession, runPrStageSession } from './staged-pr.ts'
+import {
+  runPrJudgeSession,
+  runPrMergeSession,
+  runPrPlanSession,
+  runPrRecheckSession,
+  runPrReportSession,
+  runPrStageSession,
+} from './staged-pr.ts'
 import type { DevilBackend, DevilMode, DevilReviewOptions, PrBackground, PriorFinding, ReviewLane } from './types.ts'
 
 const VALID_LANES = new Set<ReviewLane>(['correctness', 'test-audit', 'contract-fact', 'security-cost'])
@@ -167,9 +174,12 @@ function printHelp(): void {
     '  devil-ci install-mcp [--agy-bin <path>]                                       # 将 devil-ci-submit 注册到本机 Antigravity (agy) MCP 配置',
     '  devil-ci github-app-check --repo <owner/repo>                                 # 验证 GitHub App 私钥、安装授权与临时令牌换取',
     '  devil-ci pr --repo <owner/repo> --pr <num> [--channel auto|auto-free|agy-gemini|agy-claude|codex-local|openai-api|gemini-api] [--publish-status] [--auto-merge] [--expected-head-sha <sha>] [--expected-base-sha <sha>] [--expected-base-ref <ref>] [--require-github-app] [--ignore-self-check <name>] [--notify-feishu]',
-    '  devil-ci pr-plan  --repo <owner/repo> --pr <num> --session-id <id> [同 pr 参数] # 分阶段 Actions：准备隔离环境、选免费套餐并输出阶段计划',
-    '  devil-ci pr-stage --session-id <id> --stage-index <0..N>                       # 分阶段 Actions：执行单个 Stage 并实时翻绿飞书进度卡与 GitHub Checks',
-    '  devil-ci pr-judge --session-id <id> [--ignore-self-check <name>]               # 分阶段 Actions：终审裁决、发报告/行内批注、按需自动合并并清理工作区',
+    '  devil-ci pr-plan    --repo <owner/repo> --pr <num> --session-id <id> [同 pr 参数] # Prepare Workspace：隔离合入树、选免费套餐、输出 stages_matrix 与 auto_merge',
+    '  devil-ci pr-stage   --session-id <id> --stage-index <0..N>                       # Devil CI：执行单个 Stage 并实时翻绿飞书进度卡与 GitHub Checks',
+    '  devil-ci pr-recheck --session-id <id>                                            # Recheck：独立二审法官裁决、发布 PR 评论与 Files Changed 行内批注',
+    '  devil-ci pr-merge   --session-id <id> [--ignore-self-check "Auto Merge,Report"]  # Auto Merge：按 base 锁定 merge.auto=true 原子合入',
+    '  devil-ci pr-report  --session-id <id> [--github-ci-result <status>]              # Report：收口飞书 Card 1、推送最终飞书 Card 2 战报并清理工作区',
+    '  devil-ci pr-judge   --session-id <id> [--ignore-self-check <name>]               # 兼容合并版终审（顺序执行 recheck -> merge -> report）',
     '  devil-ci feishu-send-approval --repo <owner/repo> --pr <num> (--chat-id <oc_xxx> | --user-id <ou_xxx>) [--profile <name>]',
     '  devil-ci feishu-bridge --repos <owner/repo,...> (--chat-id <oc_xxx> | --user-id <ou_xxx>) [--approver <ou_xxx>] [--profile <name>] [--auto-dispatch]',
     '  devil-ci feishu-install-service --repos <owner/repo,...> (--chat-id <oc_xxx> | --user-id <ou_xxx>) [--approver <ou_xxx>] [--profile <name>] [--auto-dispatch]',
@@ -333,6 +343,77 @@ async function main(): Promise<void> {
       else if (res.status === 'error') process.exitCode = 2
     } catch (err: unknown) {
       process.stderr.write(`[devil-ci:pr-stage] FATAL: ${err instanceof Error ? err.message : String(err)}\n`)
+      process.exitCode = 2
+    }
+    return
+  }
+
+  if (command === 'pr-recheck') {
+    const sessionId = strFlag(flags, 'session-id')
+    if (!sessionId) {
+      process.stderr.write('pr-recheck 需要 --session-id <id>\n')
+      process.exitCode = 2
+      return
+    }
+    try {
+      const res = await runPrRecheckSession({ sessionId })
+      process.stdout.write(
+        `[devil-ci:pr-recheck] conclusion=${res.verdict.conclusion} blocking=${res.verdict.blocking_findings.length} errors=${res.verdict.errors.length} report=${res.reportPath}\n`,
+      )
+      if (res.verdict.conclusion === 'blocked') process.exitCode = 1
+      else if (res.verdict.conclusion === 'error') process.exitCode = 2
+    } catch (err: unknown) {
+      process.stderr.write(`[devil-ci:pr-recheck] FATAL: ${err instanceof Error ? err.message : String(err)}\n`)
+      process.exitCode = 2
+    }
+    return
+  }
+
+  if (command === 'pr-merge') {
+    const sessionId = strFlag(flags, 'session-id')
+    if (!sessionId) {
+      process.stderr.write('pr-merge 需要 --session-id <id>\n')
+      process.exitCode = 2
+      return
+    }
+    try {
+      const res = await runPrMergeSession({
+        sessionId,
+        ignoreSelfCheck: strFlag(flags, 'ignore-self-check'),
+      })
+      if (res.skipped) {
+        process.stdout.write('[devil-ci:pr-merge] skipped (merge.auto=false)\n')
+        return
+      }
+      process.stdout.write(
+        `[devil-ci:pr-merge] merged=${Boolean(res.mergeResult?.merged)} actor=${res.mergeResult?.actor ?? 'unknown'} msg=${res.mergeResult?.message ?? ''}\n`,
+      )
+      if (!res.mergeResult?.merged) process.exitCode = 1
+    } catch (err: unknown) {
+      process.stderr.write(`[devil-ci:pr-merge] FATAL: ${err instanceof Error ? err.message : String(err)}\n`)
+      process.exitCode = 2
+    }
+    return
+  }
+
+  if (command === 'pr-report') {
+    const sessionId = strFlag(flags, 'session-id')
+    if (!sessionId) {
+      process.stderr.write('pr-report 需要 --session-id <id>\n')
+      process.exitCode = 2
+      return
+    }
+    try {
+      const res = await runPrReportSession({
+        sessionId,
+        githubCiResult: strFlag(flags, 'github-ci-result'),
+        ignoreSelfCheck: strFlag(flags, 'ignore-self-check'),
+      })
+      process.stdout.write(
+        `[devil-ci:pr-report] sent_feishu=${res.sentFeishu} conclusion=${res.conclusion}\n`,
+      )
+    } catch (err: unknown) {
+      process.stderr.write(`[devil-ci:pr-report] FATAL: ${err instanceof Error ? err.message : String(err)}\n`)
       process.exitCode = 2
     }
     return

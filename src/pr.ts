@@ -392,6 +392,11 @@ export async function publishCommitStatus(params: {
   )
 }
 
+export function parseCheckNameList(raw?: string): string[] {
+  if (!raw?.trim()) return []
+  return raw.split(',').map((s) => s.trim()).filter(Boolean)
+}
+
 /**
  * Determines whether a PR head commit is genuinely awaiting Feishu bridge approval/dispatch.
  * Returns false if a self-hosted `Devil CI` job or any `devil-ci / *` Check Run is already active/completed,
@@ -407,11 +412,12 @@ export function isPendingApprovalCommit(params: {
   const desc = (match.description ?? '').trim()
   if (/^(Running |Waiting for |Judge adjudicating )/i.test(desc)) return false
 
+  const activeSelfHostedNames = new Set(['Devil CI', 'Prepare Workspace', 'Recheck'])
   // If self-hosted Devil CI or any devil-ci Check Run is already queued/in_progress/completed on this SHA, do NOT re-trigger.
   const hasActiveDevilCheckRun = params.checkRuns.some((cr) => {
     const name = cr.name ?? ''
     if (name.startsWith('devil-ci /') && cr.conclusion !== 'skipped') return true
-    if ((name === 'Devil CI' || name.startsWith('Devil CI /')) && (cr.app?.slug === undefined || cr.app.slug === 'github-actions') && cr.conclusion !== 'skipped') {
+    if ((activeSelfHostedNames.has(name) || name.startsWith('Devil CI /')) && (cr.app?.slug === undefined || cr.app.slug === 'github-actions') && cr.conclusion !== 'skipped') {
       return true
     }
     return false
@@ -774,8 +780,20 @@ export async function fetchBaseChecksForCommit(params: {
         }>
       }
 
-    const skipNames = new Set(['devil', 'Devil Approval Gate', 'check'])
-    if (params.ignoreSelfCheck) skipNames.add(params.ignoreSelfCheck)
+    const skipNames = new Set([
+      'devil',
+      'Devil Approval Gate',
+      'check',
+      'Entry',
+      'Prepare Workspace',
+      'Recheck',
+      'Auto Merge',
+      'Report',
+      'Devil CI',
+    ])
+    for (const extra of parseCheckNameList(params.ignoreSelfCheck)) {
+      skipNames.add(extra)
+    }
 
     const byName = new Map<string, BaseCheckCardItem>()
     for (const cr of raw.check_runs ?? []) {
@@ -1164,7 +1182,7 @@ export async function runPrReview(options: RunPrReviewOptions): Promise<RunPrRev
         method: mergePolicy.method,
         deleteBranch: mergePolicy.deleteBranch,
         requireGitHubApp: options.requireGitHubApp,
-        ignoreInProgressCheckNames: ignoreSelfCheckName ? [ignoreSelfCheckName] : undefined,
+        ignoreInProgressCheckNames: parseCheckNameList(ignoreSelfCheckName),
         stateDir,
       })
       if (mergeResult.merged) mergedAt = new Date().toISOString()

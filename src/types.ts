@@ -272,6 +272,7 @@ export type DevilReviewOptions = {
   timeoutMs?: number
   maxPathsPerShard?: number
   maxShardsPerLane?: number
+  maxStepRetries?: number
   concurrency?: number
   skipMergeTree?: boolean
   onlyLane?: ReviewLane

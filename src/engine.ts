@@ -24,6 +24,7 @@ import {
   cleanupSubmitTicket,
   createSubmitTicket,
   DEFAULT_MAX_SUBMIT_ATTEMPTS,
+  resetSubmitTicketForRetry,
   type SubmitTicket,
 } from './submit-report.ts'
 import type {
@@ -172,7 +173,60 @@ function resolveBackend(options: DevilReviewOptions): 'openai-agent' | 'gemini-a
   return 'openai-agent'
 }
 
-export async function invokeReadOnlyReviewer(params: {
+export const DEFAULT_MAX_STEP_RETRIES = 3
+
+/**
+ * Classifies whether a reviewer step error is strictly non-retryable (security violation,
+ * missing auth/CLI, invalid model selection, or hard quota exhaustion).
+ * All other transient / early-exit / missing-submission / denied-action / 5xx / timeout errors
+ * enter the shared 3-attempt recovery pool.
+ */
+export function isNonRetryableReviewerError(message: string): boolean {
+  return (
+    /\breviewer_modified_checkout\b/i.test(message)
+    || /\b(?:openai_missing_key|gemini_missing_key|no_free_channel_available|github_app_required)\b/i.test(message)
+    || /\bcodex_spawn_failed\b/i.test(message)
+    || /\bENOENT\b/.test(message)
+    || /\bHTTP\s+(?:401|403)\b/i.test(message)
+    || /\binvalid model selection\b/i.test(message)
+    || /\bquota_exhausted\b/i.test(message)
+  )
+}
+
+export function buildRetryContinuationNotice(params: {
+  attempt: number
+  maxAttempts: number
+  previousError: string
+  ticketId?: string
+}): string {
+  const { attempt, maxAttempts, previousError, ticketId } = params
+  const lines: string[] = [
+    '',
+    `## 【第 ${attempt}/${maxAttempts} 次接续重试指令 — 请务必遵守】`,
+    `- 上一次运行发生异常并被 Fail-Closed 拦截：\`${previousError.slice(0, 360)}\``,
+  ]
+  if (/agy_denied_actions|denied_actions=/i.test(previousError)) {
+    lines.push(
+      '- **关键修正**：上次调用了不在只读白名单里的命令或工具，导致无头沙箱直接中断会话！',
+      '- 本轮**严禁**调用 `node`/`python`/`bash` 等非白名单命令，请**仅使用内置只读读文件/搜索能力或只读 git 命令（git diff / git show / git log / git grep）**完成审查，然后立即调用 `submit_report` 提交！',
+    )
+  } else if (/missing_submission|missing_output|empty_output/i.test(previousError)) {
+    lines.push(
+      `- **关键修正**：上次结束前**没有调用 \`submit_report\` 工具**提交结果！本轮完成审查后，**必须**调用 \`submit_report\` 工具（\`ticket_id: "${ticketId ?? ''}"\`）并收到 \`HTTP 200 OK\` 返回后，才可回复 \`SUBMITTED\` 结束！`,
+    )
+  } else if (/submit_attempts_exhausted|consecutive_tool_failures/i.test(previousError)) {
+    lines.push(
+      `- **关键修正**：上一轮 \`submit_report\` 校验或工具调用连续失败（见上方错因）。本轮请严格核对全部 10 个顶层字段、SHA256 指纹与 100% 必审路径覆盖后，再调用 \`submit_report\`（\`ticket_id: "${ticketId ?? ''}"\`）。`,
+    )
+  } else {
+    lines.push(
+      `- 请忽略上次瞬态中断，重新完整审阅分配文件并务必通过 \`submit_report\`（\`ticket_id: "${ticketId ?? ''}"\`）提交最终结构化报告。`,
+    )
+  }
+  return lines.join('\n')
+}
+
+async function invokeReadOnlyReviewerOnce(params: {
   options: DevilReviewOptions
   checkoutDir: string
   workDir: string
@@ -203,6 +257,7 @@ export async function invokeReadOnlyReviewer(params: {
       timeoutMs,
       label: params.label,
       submitTicket: params.submitTicket,
+      disableInternalRetry: true,
       extraEnv: options.extraEnv,
     })
   }
@@ -260,6 +315,58 @@ export async function invokeReadOnlyReviewer(params: {
     defaultHeadSha: params.defaultHeadSha,
     submitTicket: params.submitTicket,
   })
+}
+
+export async function invokeReadOnlyReviewer(params: {
+  options: DevilReviewOptions
+  checkoutDir: string
+  workDir: string
+  schemaPath: string
+  outputJsonPath: string
+  prompt: string
+  model?: string
+  reasoningEffort?: string
+  label: string
+  defaultBaseSha: string
+  defaultHeadSha: string
+  submitTicket?: SubmitTicket
+}): Promise<{ rawJson: unknown; usage: TokenUsage }> {
+  const maxAttempts = Math.max(1, params.options.maxStepRetries ?? DEFAULT_MAX_STEP_RETRIES)
+  const baseBackoffMs = Number(process.env.DEVIL_CI_RETRY_BACKOFF_MS ?? '1500')
+  const attemptErrors: string[] = []
+  let activePrompt = params.prompt
+
+  for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
+    try {
+      return await invokeReadOnlyReviewerOnce({
+        ...params,
+        workDir: attempt === 1 ? params.workDir : `${params.workDir}-retry${attempt}`,
+        prompt: activePrompt,
+      })
+    } catch (err: unknown) {
+      const msg = err instanceof Error ? err.message : String(err)
+      attemptErrors.push(`#${attempt}[${msg.slice(0, 220)}]`)
+      if (isNonRetryableReviewerError(msg) || attempt >= maxAttempts) {
+        if (attemptErrors.length === 1) throw err
+        throw new Error(`step_retries_exhausted (${attempt}/${maxAttempts}): ${attemptErrors.join(' ; ')}`)
+      }
+      if (params.submitTicket) {
+        await resetSubmitTicketForRetry(params.submitTicket.ticket_id, msg).catch(() => {})
+      }
+      activePrompt = params.prompt + buildRetryContinuationNotice({
+        attempt: attempt + 1,
+        maxAttempts,
+        previousError: msg,
+        ticketId: params.submitTicket?.ticket_id,
+      })
+      const delayMs = Number.isFinite(baseBackoffMs) && baseBackoffMs >= 0 ? baseBackoffMs * attempt : 1500 * attempt
+      if (delayMs > 0) {
+        await new Promise((r) => setTimeout(r, delayMs))
+      }
+    }
+  }
+
+  throw new Error(`step_retries_exhausted: ${attemptErrors.join(' ; ')}`)
 }
 
 export async function buildChangeProfileSummary(
