@@ -17,6 +17,11 @@ import { runGeminiReadOnlyAgent } from '../src/gemini-agent.ts'
 import { processMcpJsonRpcMessage } from '../src/mcp-submit.ts'
 import { runOpenAiReadOnlyAgent } from '../src/openai-agent.ts'
 import { parseCheckNameList } from '../src/pr.ts'
+import { ensureSessionCheckout, runPrReportSession, type StagedSessionState } from '../src/staged-pr.ts'
+import { prepareReviewWorkspace } from '../src/git.ts'
+import { execFile } from 'node:child_process'
+import { promisify } from 'node:util'
+import { access, mkdir } from 'node:fs/promises'
 import {
   cleanupSubmitTicket,
   createSubmitTicket,
@@ -597,6 +602,132 @@ test('shared 3-attempt retry pool recovers from missing_submission and denied_ac
     else process.env.DEVIL_CI_RETRY_BACKOFF_MS = prevBackoff
     if (prevDisableMcp === undefined) delete process.env.DEVIL_CI_DISABLE_MCP_SUBMIT
     else process.env.DEVIL_CI_DISABLE_MCP_SUBMIT = prevDisableMcp
+    await rm(dir, { recursive: true, force: true })
+  }
+})
+
+test('ensureSessionCheckout lazily recovers deleted checkout worktree with matching review_tree_sha and pr-report handles cancelled cleanup', async () => {
+  const execFileAsync = promisify(execFile)
+  const dir = await mkdtemp(join(tmpdir(), 'devil-lazy-recovery-'))
+  const repoDir = join(dir, 'repo')
+  const stateDir = join(dir, 'state')
+  const sessionId = 'run-999-1'
+  const sessionDir = join(stateDir, 'sessions', sessionId)
+  const sessionFile = join(sessionDir, 'session.json')
+  const workRoot = join(sessionDir, 'work')
+
+  try {
+    await mkdir(repoDir, { recursive: true })
+    await execFileAsync('git', ['init', '-b', 'main'], { cwd: repoDir })
+    await execFileAsync('git', ['config', 'user.email', 'test@example.com'], { cwd: repoDir })
+    await execFileAsync('git', ['config', 'user.name', 'Test'], { cwd: repoDir })
+    await writeFile(join(repoDir, 'a.txt'), 'base\n')
+    await execFileAsync('git', ['add', '.'], { cwd: repoDir })
+    await execFileAsync('git', ['commit', '-m', 'base'], { cwd: repoDir })
+    const baseSha = (await execFileAsync('git', ['rev-parse', 'HEAD'], { cwd: repoDir })).stdout.trim()
+    await writeFile(join(repoDir, 'a.txt'), 'head\n')
+    await execFileAsync('git', ['add', '.'], { cwd: repoDir })
+    await execFileAsync('git', ['commit', '-m', 'head'], { cwd: repoDir })
+    const headSha = (await execFileAsync('git', ['rev-parse', 'HEAD'], { cwd: repoDir })).stdout.trim()
+
+    const ws = await prepareReviewWorkspace({
+      repoPath: repoDir,
+      baseRef: baseSha,
+      headRef: headSha,
+      workRoot,
+    })
+
+    const fakeState: StagedSessionState = {
+      schema_version: 1,
+      session_id: sessionId,
+      created_at: new Date().toISOString(),
+      started_ms: Date.now(),
+      state_dir: stateDir,
+      session_dir: sessionDir,
+      output_dir: join(sessionDir, 'output'),
+      work_root: workRoot,
+      evidence_dir: join(sessionDir, 'output', 'evidence'),
+      bare_repo_path: repoDir,
+      checkout_dir: ws.checkoutDir,
+      repo: 'owner/demo',
+      pr: {
+        repo: 'owner/demo',
+        number: 1,
+        title: 'test',
+        body: '',
+        author: 'tester',
+        url: 'https://github.com/owner/demo/pull/1',
+        isDraft: false,
+        baseRefName: 'main',
+        headRefName: 'feat',
+        baseSha,
+        headSha,
+        changedFiles: 1,
+      },
+      mode: 'nightmare',
+      channel: 'agy-gemini',
+      resolution: {
+        channel: 'agy-gemini',
+        tier: 1,
+        backend: 'agy',
+        label: 'test',
+        prosecutorEffort: 'high',
+        judgeEffort: 'high',
+      },
+      quota_reason: 'ok',
+      merge_policy: { auto: false, method: 'squash', deleteBranch: true },
+      auth_mode: 'gh-cli',
+      publish_status: false,
+      require_github_app: false,
+      auto_merge_flag: false,
+      trigger_label: 'test',
+      gate_context: 'devil-ci / 6. Judge & Gate',
+      active_judge_context: 'devil-ci / 6. Judge & Gate',
+      judge_name: '6. Judge & Gate',
+      pipeline_path: null,
+      rules_path: null,
+      base_sha: baseSha,
+      head_sha: headSha,
+      merge_base_sha: ws.mergeBaseSha,
+      review_tree_sha: ws.reviewTreeSha,
+      rules_sha256: 'a'.repeat(64),
+      context_sha256: 'b'.repeat(64),
+      merged_rules: '',
+      changed_paths: ['a.txt'],
+      target_only_paths: [],
+      prior_findings: [],
+      existing_comment_rounds: 0,
+      change_profile_summary: '',
+      commit_timeline_summary: '',
+      nearby_docs_summary: '',
+      concurrency: 1,
+      timeout_ms: 10_000,
+      stages: [],
+      stage_progress: [{ id: 's1', name: 'Stage 1', status: 'running' }],
+      check_run_ids: {},
+      check_run_urls: {},
+      completed_stages: [],
+      lane_records: [],
+      errors: [],
+      pre_adjudications: {},
+      pre_judge_usages: [],
+      fail_fast_stopped_stage: null,
+    }
+    await mkdir(sessionDir, { recursive: true })
+    await writeFile(sessionFile, JSON.stringify(fakeState, null, 2), 'utf8')
+
+    // 1. Delete work_root to simulate Attempt 1 cleanup before "Re-run failed jobs"
+    await rm(workRoot, { recursive: true, force: true })
+    const rec = await ensureSessionCheckout(fakeState, sessionFile)
+    assert.equal(rec.recovered, true)
+    await access(fakeState.checkout_dir)
+    assert.equal((await readFile(join(fakeState.checkout_dir, 'a.txt'), 'utf8')).trim(), 'head')
+
+    // 2. Cancelled report immediately cleans work_root and returns conclusion='cancelled'
+    const cancelRes = await runPrReportSession({ sessionId, stateDir, cancelled: true })
+    assert.equal(cancelRes.conclusion, 'cancelled')
+    await assert.rejects(() => access(workRoot))
+  } finally {
     await rm(dir, { recursive: true, force: true })
   }
 })

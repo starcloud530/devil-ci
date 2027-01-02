@@ -404,9 +404,11 @@ async function main(): Promise<void> {
       return
     }
     try {
+      const cancelledFlag = flags.cancelled === true || strFlag(flags, 'cancelled')?.toLowerCase() === 'true'
       const res = await runPrReportSession({
         sessionId,
         githubCiResult: strFlag(flags, 'github-ci-result'),
+        cancelled: cancelledFlag,
         ignoreSelfCheck: strFlag(flags, 'ignore-self-check'),
       })
       process.stdout.write(

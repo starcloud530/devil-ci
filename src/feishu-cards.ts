@@ -410,7 +410,7 @@ export function buildRunningCard(params: {
   actionsRunUrl?: string
   prUrl?: string
   stageProgress?: RunningStageProgress[]
-  headerStatusOverride?: { title: string; template: 'wathet' | 'green' | 'red' | 'orange' }
+  headerStatusOverride?: { title: string; template: 'wathet' | 'green' | 'red' | 'orange' | 'grey' }
 }): Record<string, unknown> {
   const isAuto = params.autoDispatched === true
   const prUrl = params.prUrl ?? `https://github.com/${params.repo}/pull/${params.prNumber}`

@@ -1,5 +1,5 @@
 import { randomBytes } from 'node:crypto'
-import { appendFile, mkdir, readdir, readFile, rename, rm, stat, writeFile } from 'node:fs/promises'
+import { access, appendFile, mkdir, readdir, readFile, rename, rm, stat, writeFile } from 'node:fs/promises'
 import { dirname, join, resolve } from 'node:path'
 
 import { isHybridBuiltin } from './builtin-checks.ts'
@@ -200,7 +200,7 @@ async function readSessionState(sessionId: string, stateDir: string): Promise<{ 
 
 async function syncFeishuProgressCard(
   state: StagedSessionState,
-  headerOverride?: { title: string; template: 'wathet' | 'green' | 'red' | 'orange' },
+  headerOverride?: { title: string; template: 'wathet' | 'green' | 'red' | 'orange' | 'grey' },
 ): Promise<void> {
   if (!state.feishu_message_id || !state.feishu_target) return
   const card = buildRunningCard({
@@ -701,6 +701,44 @@ export async function runPrPlanSession(options: {
   }
 }
 
+/**
+ * Lazy Recovery: verifies `state.checkout_dir` still exists before a staged job reads it.
+ * If a prior attempt cleaned up `work_root` and GitHub Actions ran "Re-run failed jobs"
+ * reusing the cached `session_id`, transparently rebuilds the exact frozen test-merge worktree
+ * from `base_sha` + `head_sha` and asserts `review_tree_sha` matches identically (Fail-Closed).
+ */
+export async function ensureSessionCheckout(
+  state: StagedSessionState,
+  sessionFile: string,
+): Promise<{ recovered: boolean }> {
+  try {
+    await access(state.checkout_dir)
+    return { recovered: false }
+  } catch {
+    // Missing checkout directory -> lazily rebuild from frozen SHAs.
+  }
+
+  const appClient = getGitHubAppClient(state.state_dir)
+  await ensureBareRepoCache(state.pr.repo, state.base_sha, state.head_sha, state.state_dir, appClient).catch(() => {})
+  await mkdir(state.work_root, { recursive: true, mode: 0o700 })
+  const rebuilt = await prepareReviewWorkspace({
+    repoPath: state.bare_repo_path,
+    baseRef: state.base_sha,
+    headRef: state.head_sha,
+    workRoot: state.work_root,
+    rulesPath: state.rules_path ?? undefined,
+  })
+  if (rebuilt.reviewTreeSha !== state.review_tree_sha) {
+    await rebuilt.cleanup().catch(() => {})
+    throw new Error(
+      `lazy_recovery_tree_mismatch: 重建合入树指纹不一致 (${rebuilt.reviewTreeSha.slice(0, 12)} != ${state.review_tree_sha.slice(0, 12)})，按 Fail-Closed 拒绝继续`,
+    )
+  }
+  state.checkout_dir = rebuilt.checkoutDir
+  await atomicWriteSession(sessionFile, state)
+  return { recovered: true }
+}
+
 export async function runPrStageSession(options: {
   sessionId: string
   stageIndex: number
@@ -727,7 +765,40 @@ export async function runPrStageSession(options: {
     }
   }
 
-  if (state.fail_fast_stopped_stage) {
+  // Support idempotent "Re-run failed jobs": if this stage previously failed or triggered fail_fast,
+  // clear its stale records/errors and any downstream skipped records so Attempt 2 starts clean.
+  const isRerunOfStage = state.completed_stages.includes(options.stageIndex)
+  if (isRerunOfStage) {
+    const affectedStageIds = new Set(state.stages.slice(options.stageIndex).map((s) => s.id))
+    const affectedStepIds = new Set(state.stages.slice(options.stageIndex).flatMap((s) => s.stepIds))
+    state.completed_stages = state.completed_stages.filter((idx) => idx < options.stageIndex)
+    state.lane_records = state.lane_records.filter(
+      (rec) => !(rec.stageId ? affectedStageIds.has(rec.stageId) : affectedStepIds.has(rec.lane)),
+    )
+    state.errors = state.errors.filter((err) => {
+      for (const stepId of affectedStepIds) {
+        if (err.startsWith(`prosecutor-${stepId}-`)) return false
+      }
+      for (const stId of affectedStageIds) {
+        if (err.startsWith(`judge-${stId}:`)) return false
+      }
+      return true
+    })
+    if (state.fail_fast_stopped_stage && state.stages.slice(options.stageIndex).some((s) => s.name === state.fail_fast_stopped_stage)) {
+      state.fail_fast_stopped_stage = null
+    }
+    state.recheck_result = undefined
+    state.merge_result = undefined
+    state.merged_at = undefined
+    for (const st of state.stages.slice(options.stageIndex)) {
+      const p = state.stage_progress.find((item) => item.id === st.id)
+      if (p) {
+        p.status = 'pending'
+        p.durationMs = undefined
+        p.detail = undefined
+      }
+    }
+  } else if (state.fail_fast_stopped_stage) {
     return {
       status: 'skipped',
       stageId: stage.id,
@@ -737,6 +808,8 @@ export async function runPrStageSession(options: {
       durationMs: 0,
     }
   }
+
+  await ensureSessionCheckout(state, sessionFile)
 
   const stageStarted = Date.now()
   const progEntry = state.stage_progress.find((p) => p.id === stage.id)
@@ -987,6 +1060,7 @@ export async function runPrRecheckSession(options: {
   const stateDir = options.stateDir ?? defaultStateDir()
   const ledgerPath = join(stateDir, 'quota-ledger.json')
   const { state, sessionFile } = await readSessionState(options.sessionId, stateDir)
+  await ensureSessionCheckout(state, sessionFile)
   const judgeStarted = Date.now()
 
   const judgeProg = state.stage_progress.find((p) => p.id === 'judge')
@@ -1231,6 +1305,7 @@ export async function runPrReportSession(options: {
   sessionId: string
   stateDir?: string
   githubCiResult?: string
+  cancelled?: boolean
   ignoreSelfCheck?: string
 }): Promise<{
   sentFeishu: boolean
@@ -1239,14 +1314,31 @@ export async function runPrReportSession(options: {
   const stateDir = options.stateDir ?? defaultStateDir()
   const ledgerPath = join(stateDir, 'quota-ledger.json')
   const { state } = await readSessionState(options.sessionId, stateDir)
+  let shouldCleanWorkRoot = false
 
   try {
+    if (options.cancelled) {
+      shouldCleanWorkRoot = true
+      for (const p of state.stage_progress) {
+        if (p.status === 'running' || p.status === 'pending') {
+          p.status = 'skipped'
+          p.detail = '已取消'
+        }
+      }
+      await syncFeishuProgressCard(state, {
+        title: `⚪ PR #${state.pr.number} Cancelled (Superseded) · ${state.pr.repo.split('/').pop()}`,
+        template: 'grey',
+      })
+      return { sentFeishu: Boolean(state.feishu_message_id), conclusion: 'cancelled' }
+    }
+
     const recheck = state.recheck_result
     const mergeResult = state.merge_result
     const mergedAt = state.merged_at
     const ignoreRaw = options.ignoreSelfCheck?.trim() || state.ignore_self_check?.trim()
 
-    // Early abort before Recheck (e.g. GitHub CI unit tests failed)
+    // Early abort before Recheck (e.g. GitHub CI unit tests failed):
+    // Keep work_root for "Re-run failed jobs" (lazily GC'd after 24h by pruneStaleSessions).
     if (!recheck) {
       const reason = options.githubCiResult && options.githubCiResult !== 'success'
         ? `GitHub CI 基础门禁未通过（${options.githubCiResult}），已跳过 Devil CI AI 审阅`
@@ -1273,6 +1365,9 @@ export async function runPrReportSession(options: {
     }
 
     const { verdict, comment_url: commentUrl, check_run_url: checkRunUrl, judge_duration_ms: judgeDurationMs } = recheck
+    // Only clean work_root immediately on terminal pass (or merged); on blocked/error keep work_root
+    // for instant GitHub Actions "Re-run failed jobs" (lazily GC'd after 24h + lazily rebuilt if missing).
+    shouldCleanWorkRoot = verdict.conclusion === 'pass'
     const judgeProg = state.stage_progress.find((p) => p.id === 'judge')
     if (judgeProg && verdict.conclusion === 'pass' && mergeResult?.merged) {
       judgeProg.detail = '已自动合并'
@@ -1387,8 +1482,9 @@ export async function runPrReportSession(options: {
 
     return { sentFeishu: Boolean(state.feishu_target), conclusion: verdict.conclusion }
   } finally {
-    // Always clean temporary worktree checkout while preserving summary.md, verdict.json, and failed logs in evidence/.
-    await rm(state.work_root, { recursive: true, force: true }).catch(() => {})
+    if (shouldCleanWorkRoot) {
+      await rm(state.work_root, { recursive: true, force: true }).catch(() => {})
+    }
   }
 }
 
