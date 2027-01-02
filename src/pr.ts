@@ -65,6 +65,10 @@ export type RunPrReviewOptions = {
   publishStatus?: boolean
   granularStatus?: boolean
   autoMerge?: boolean
+  expectedHeadSha?: string
+  expectedBaseSha?: string
+  expectedBaseRef?: string
+  requireGitHubApp?: boolean
   ignoreSelfCheck?: string
   triggerLabel?: string
   statusContext?: string
@@ -387,6 +391,33 @@ export async function publishCommitStatus(params: {
   )
 }
 
+/**
+ * Determines whether a PR head commit is genuinely awaiting Feishu bridge approval/dispatch.
+ * Returns false if a self-hosted `Devil CI` job or any `devil-ci / *` Check Run is already active/completed,
+ * or if the pending status description indicates an execution already in flight (prevents duplicate runs).
+ */
+export function isPendingApprovalCommit(params: {
+  statuses: ReadonlyArray<{ context?: string; state?: string; description?: string }>
+  checkRuns: ReadonlyArray<{ name?: string; status?: string; conclusion?: string | null; app?: { slug?: string } }>
+  acceptedContexts: ReadonlySet<string>
+}): boolean {
+  const match = params.statuses.find((s) => typeof s.context === 'string' && params.acceptedContexts.has(s.context))
+  if (!match || match.state !== 'pending') return false
+  const desc = (match.description ?? '').trim()
+  if (/^(Running |Waiting for |Judge adjudicating )/i.test(desc)) return false
+
+  // If self-hosted Devil CI or any devil-ci Check Run is already queued/in_progress/completed on this SHA, do NOT re-trigger.
+  const hasActiveDevilCheckRun = params.checkRuns.some((cr) => {
+    const name = cr.name ?? ''
+    if (name.startsWith('devil-ci /') && cr.conclusion !== 'skipped') return true
+    if (name === 'Devil CI' && (cr.app?.slug === undefined || cr.app.slug === 'github-actions') && cr.conclusion !== 'skipped') {
+      return true
+    }
+    return false
+  })
+  return !hasActiveDevilCheckRun
+}
+
 export async function listPendingApprovalPrs(
   repo: string,
   statusContext = DEFAULT_GATE_CONTEXT,
@@ -472,17 +503,32 @@ export async function listPendingApprovalPrs(
   for (const pr of prs) {
     if (pr.isDraft) continue
     try {
-      const statusData = appClient
-        ? await appClient.repoRequest<{ statuses?: Array<{ context?: string; state?: string }> }>(
-          repo,
-          'GET',
-          `/repos/${repo}/commits/${pr.headSha}/status`,
-        )
-        : JSON.parse(await runGh(['api', `repos/${repo}/commits/${pr.headSha}/status`], undefined, repo)) as {
-          statuses?: Array<{ context?: string; state?: string }>
-        }
-      const match = (statusData.statuses ?? []).find((s) => typeof s.context === 'string' && acceptedContexts.has(s.context))
-      if (match?.state === 'pending') {
+      const [statusData, checkRunsData] = appClient
+        ? await Promise.all([
+          appClient.repoRequest<{ statuses?: Array<{ context?: string; state?: string; description?: string }> }>(
+            repo,
+            'GET',
+            `/repos/${repo}/commits/${pr.headSha}/status`,
+          ),
+          appClient.repoRequest<{ check_runs?: Array<{ name?: string; status?: string; conclusion?: string | null; app?: { slug?: string } }> }>(
+            repo,
+            'GET',
+            `/repos/${repo}/commits/${pr.headSha}/check-runs?per_page=100`,
+          ).catch(() => ({ check_runs: [] })),
+        ])
+        : await Promise.all([
+          runGh(['api', `repos/${repo}/commits/${pr.headSha}/status`], undefined, repo).then((s) => JSON.parse(s) as {
+            statuses?: Array<{ context?: string; state?: string; description?: string }>
+          }),
+          runGh(['api', `repos/${repo}/commits/${pr.headSha}/check-runs?per_page=100`], undefined, repo)
+            .then((s) => JSON.parse(s) as { check_runs?: Array<{ name?: string; status?: string; conclusion?: string | null; app?: { slug?: string } }> })
+            .catch(() => ({ check_runs: [] })),
+        ])
+      if (isPendingApprovalCommit({
+        statuses: statusData.statuses ?? [],
+        checkRuns: checkRunsData.check_runs ?? [],
+        acceptedContexts,
+      })) {
         pending.push({
           repo,
           number: pr.number,
@@ -544,8 +590,11 @@ export async function mergePrDeterministic(params: {
   repo: string
   prNumber: number
   expectedHeadSha: string
+  expectedBaseRef?: string
+  expectedBaseSha?: string
   method?: MergeMethod
   deleteBranch?: boolean
+  requireGitHubApp?: boolean
   ignoreInProgressCheckNames?: string[]
   stateDir?: string
 }): Promise<DeterministicMergeResult> {
@@ -557,14 +606,23 @@ export async function mergePrDeterministic(params: {
       repo: params.repo,
       prNumber: params.prNumber,
       expectedHeadSha: params.expectedHeadSha,
+      expectedBaseRef: params.expectedBaseRef,
+      expectedBaseSha: params.expectedBaseSha,
       method: mergeMethod,
       deleteBranch: params.deleteBranch,
       ignoreInProgressCheckNames: params.ignoreInProgressCheckNames,
     })
   }
+  if (params.requireGitHubApp) {
+    return {
+      merged: false,
+      message: 'github_app_required: 已强制要求 GitHub App 身份，未检测到有效 App 配置，禁止回退个人 gh CLI 合并。',
+      actor: 'gh-cli',
+    }
+  }
 
   const ignoreNames = new Set((params.ignoreInProgressCheckNames ?? []).map((n) => n.trim()).filter(Boolean))
-  // Fallback: owner-scoped gh CLI with the exact same 4 deterministic checks + --match-head-commit CAS lock
+  // Fallback: owner-scoped gh CLI with the exact same deterministic checks + --match-head-commit CAS lock
   const prRaw = await runGh(
     ['api', `repos/${params.repo}/pulls/${params.prNumber}`],
     undefined,
@@ -574,8 +632,8 @@ export async function mergePrDeterministic(params: {
     state: string
     draft: boolean
     mergeable: boolean | null
-    head: { sha: string; ref: string }
-    base: { ref: string }
+    head: { sha: string; ref: string; repo?: { full_name?: string } | null }
+    base: { ref: string; sha?: string }
   }
   if (pr.state !== 'open') {
     return { merged: false, message: `PR #${params.prNumber} 当前状态为 ${pr.state}，已跳过合并。`, actor: 'gh-cli' }
@@ -587,6 +645,20 @@ export async function mergePrDeterministic(params: {
     return {
       merged: false,
       message: `PR #${params.prNumber} 已有新提交（当前 ${pr.head.sha.slice(0, 7)} != 已审 ${params.expectedHeadSha.slice(0, 7)}），拒绝合入未经审阅的代码。`,
+      actor: 'gh-cli',
+    }
+  }
+  if (params.expectedBaseRef && pr.base.ref !== params.expectedBaseRef) {
+    return {
+      merged: false,
+      message: `PR #${params.prNumber} 目标分支已变更（当前 ${pr.base.ref} != 已审 ${params.expectedBaseRef}），拒绝沿用旧分支策略合入。`,
+      actor: 'gh-cli',
+    }
+  }
+  if (params.expectedBaseSha && pr.base.sha && pr.base.sha !== params.expectedBaseSha) {
+    return {
+      merged: false,
+      message: `PR #${params.prNumber} 目标分支基线已推进（当前 ${pr.base.sha.slice(0, 7)} != 已审 ${params.expectedBaseSha.slice(0, 7)}），需重新运行门禁后再合并。`,
       actor: 'gh-cli',
     }
   }
@@ -632,8 +704,26 @@ export async function mergePrDeterministic(params: {
     mergeMethodFlag,
     '--match-head-commit', params.expectedHeadSha,
   ]
-  if (params.deleteBranch !== false) mergeArgs.push('--delete-branch')
   await runGh(mergeArgs, undefined, params.repo)
+
+  let branchDeleted = false
+  let branchPreservedNote = ''
+  const sameRepo = pr.head.repo?.full_name?.toLowerCase() === params.repo.toLowerCase()
+  if (params.deleteBranch !== false && sameRepo && pr.head.ref && pr.head.ref !== pr.base.ref) {
+    try {
+      const encodedRef = pr.head.ref.split('/').map((seg) => encodeURIComponent(seg)).join('/')
+      const refRaw = await runGh(['api', `repos/${params.repo}/git/ref/heads/${encodedRef}`], undefined, params.repo)
+      const currentRef = JSON.parse(refRaw) as { object?: { sha?: string } }
+      if (currentRef.object?.sha === params.expectedHeadSha) {
+        await runGh(['api', '--method', 'DELETE', `repos/${params.repo}/git/refs/heads/${encodedRef}`], undefined, params.repo)
+        branchDeleted = true
+      } else if (currentRef.object?.sha) {
+        branchPreservedNote = `（源分支已推进至 ${currentRef.object.sha.slice(0, 7)}，已保留未合入提交）`
+      }
+    } catch {
+      // Non-fatal: branch may already be auto-deleted.
+    }
+  }
 
   const postPrRaw = await runGh(['api', `repos/${params.repo}/pulls/${params.prNumber}`], undefined, params.repo)
   const postPr = JSON.parse(postPrRaw) as { merge_commit_sha?: string | null }
@@ -641,8 +731,8 @@ export async function mergePrDeterministic(params: {
   return {
     merged: true,
     sha: postPr.merge_commit_sha ?? undefined,
-    message: `已由宿主程序通过 gh 原子 ${methodLabel} 合并到 ${pr.base.ref}${postPr.merge_commit_sha ? `（commit ${postPr.merge_commit_sha.slice(0, 7)}）` : ''}`,
-    branchDeleted: params.deleteBranch !== false,
+    message: `已由宿主程序通过 gh 原子 ${methodLabel} 合并到 ${pr.base.ref}${postPr.merge_commit_sha ? `（commit ${postPr.merge_commit_sha.slice(0, 7)}）` : ''}${branchPreservedNote}`,
+    branchDeleted,
     actor: 'gh-cli',
   }
 }
@@ -719,6 +809,9 @@ export async function runPrReview(options: RunPrReviewOptions): Promise<RunPrRev
   const stateDir = options.stateDir ?? defaultStateDir()
   const ledgerPath = join(stateDir, 'quota-ledger.json')
   const appClient = getGitHubAppClient(stateDir)
+  if (options.requireGitHubApp && !appClient) {
+    throw new Error('github_app_required: 已启用 --require-github-app，但未配置有效的 DEVIL_CI_GITHUB_APP_ID / 私钥，禁止回退个人 gh 账号')
+  }
   const authMode: 'github-app' | 'gh-cli' = appClient ? 'github-app' : 'gh-cli'
 
   options.onProgress?.(`正在查询 ${options.repo}#${options.prNumber} 元数据与本机额度 (${authMode})...`)
@@ -727,6 +820,22 @@ export async function runPrReview(options: RunPrReviewOptions): Promise<RunPrRev
     inspectLocalQuota({ ledgerPath }),
     fetchExistingDevilComment(options.repo, options.prNumber, stateDir).catch(() => null),
   ])
+
+  if (options.expectedHeadSha && pr.headSha !== options.expectedHeadSha) {
+    throw new Error(
+      `stale_pr_head_mismatch: 工作流事件提交 ${options.expectedHeadSha.slice(0, 7)} 与当前 PR head ${pr.headSha.slice(0, 7)} 不一致，已拒绝审阅过期工作流（防止误用旧基础门禁结果）`,
+    )
+  }
+  if (options.expectedBaseRef && pr.baseRefName !== options.expectedBaseRef) {
+    throw new Error(
+      `stale_pr_base_ref_mismatch: 工作流事件目标分支 ${options.expectedBaseRef} 与当前 PR base ${pr.baseRefName} 不一致，已拒绝审阅`,
+    )
+  }
+  if (options.expectedBaseSha && pr.baseSha !== options.expectedBaseSha) {
+    throw new Error(
+      `stale_pr_base_mismatch: 工作流事件基线 ${options.expectedBaseSha.slice(0, 7)} 与当前 PR base ${pr.baseSha.slice(0, 7)} 不一致，已拒绝审阅`,
+    )
+  }
 
   const resolution = resolveChannelConfig(options.channel, quotaBefore)
   if (resolution.channel === 'codex-local' && !quotaBefore.codexBinary) {
@@ -1046,8 +1155,11 @@ export async function runPrReview(options: RunPrReviewOptions): Promise<RunPrRev
         repo: pr.repo,
         prNumber: pr.number,
         expectedHeadSha: pr.headSha,
+        expectedBaseRef: pr.baseRefName,
+        expectedBaseSha: pr.baseSha,
         method: mergePolicy.method,
         deleteBranch: mergePolicy.deleteBranch,
+        requireGitHubApp: options.requireGitHubApp,
         ignoreInProgressCheckNames: ignoreSelfCheckName ? [ignoreSelfCheckName] : undefined,
         stateDir,
       })

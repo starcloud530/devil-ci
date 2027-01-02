@@ -330,6 +330,8 @@ export class GitHubAppClient {
     repo: string
     prNumber: number
     expectedHeadSha: string
+    expectedBaseRef?: string
+    expectedBaseSha?: string
     method?: MergeMethod
     deleteBranch?: boolean
     ignoreInProgressCheckNames?: string[]
@@ -343,7 +345,7 @@ export class GitHubAppClient {
       mergeable_state?: string
       title: string
       head: { sha: string; ref: string; repo?: { full_name?: string } | null }
-      base: { ref: string; repo?: { full_name?: string } | null }
+      base: { ref: string; sha?: string; repo?: { full_name?: string } | null }
     }>(params.repo, 'GET', `/repos/${params.repo}/pulls/${params.prNumber}`)
 
     if (pr.state !== 'open') {
@@ -356,6 +358,20 @@ export class GitHubAppClient {
       return {
         merged: false,
         message: `PR #${params.prNumber} 已有新提交（当前 ${pr.head.sha.slice(0, 7)} != 已审 ${params.expectedHeadSha.slice(0, 7)}），拒绝合入未经审阅的代码。`,
+        actor: 'github-app',
+      }
+    }
+    if (params.expectedBaseRef && pr.base.ref !== params.expectedBaseRef) {
+      return {
+        merged: false,
+        message: `PR #${params.prNumber} 目标分支已变更（当前 ${pr.base.ref} != 已审 ${params.expectedBaseRef}），拒绝沿用旧分支策略合入。`,
+        actor: 'github-app',
+      }
+    }
+    if (params.expectedBaseSha && pr.base.sha && pr.base.sha !== params.expectedBaseSha) {
+      return {
+        merged: false,
+        message: `PR #${params.prNumber} 目标分支基线已推进（当前 ${pr.base.sha.slice(0, 7)} != 已审 ${params.expectedBaseSha.slice(0, 7)}），需重新运行门禁后再合并。`,
         actor: 'github-app',
       }
     }
@@ -418,12 +434,23 @@ export class GitHubAppClient {
     }
 
     let branchDeleted = false
+    let branchPreservedNote = ''
     const sameRepo = pr.head.repo?.full_name?.toLowerCase() === params.repo.toLowerCase()
     if (params.deleteBranch !== false && sameRepo && pr.head.ref && pr.head.ref !== pr.base.ref) {
       try {
         const encodedRef = pr.head.ref.split('/').map((seg) => encodeURIComponent(seg)).join('/')
-        await this.repoRequest(params.repo, 'DELETE', `/repos/${params.repo}/git/refs/heads/${encodedRef}`)
-        branchDeleted = true
+        // Guard against deleting a branch that received a newer commit after merge completed.
+        const currentRef = await this.repoRequest<{ object?: { sha?: string } }>(
+          params.repo,
+          'GET',
+          `/repos/${params.repo}/git/ref/heads/${encodedRef}`,
+        )
+        if (currentRef.object?.sha === params.expectedHeadSha) {
+          await this.repoRequest(params.repo, 'DELETE', `/repos/${params.repo}/git/refs/heads/${encodedRef}`)
+          branchDeleted = true
+        } else if (currentRef.object?.sha) {
+          branchPreservedNote = `（源分支已推进至 ${currentRef.object.sha.slice(0, 7)}，已保留未合入提交）`
+        }
       } catch {
         // Non-fatal: branch may already be auto-deleted by repo setting.
       }
@@ -433,7 +460,7 @@ export class GitHubAppClient {
     return {
       merged: true,
       sha: mergeRes.sha,
-      message: `已由 GitHub App 原子 ${methodLabel} 合并到 ${pr.base.ref}（commit ${mergeRes.sha?.slice(0, 7) ?? 'unknown'}）`,
+      message: `已由 GitHub App 原子 ${methodLabel} 合并到 ${pr.base.ref}（commit ${mergeRes.sha?.slice(0, 7) ?? 'unknown'}）${branchPreservedNote}`,
       branchDeleted,
       actor: 'github-app',
     }
