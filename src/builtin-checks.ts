@@ -362,7 +362,7 @@ export const BUILTIN_CHECKS_CATALOG: Record<BuiltinCheckId, BuiltinCheckSpec> = 
       '审查代码的工程美学、语言地道表达力、架构模式选型、函数编排拆分与反硬编码；只在明显损害可读性、可维护性或鲁棒性时阻断，超大文件等温和治理项给 P3 非阻塞警告。',
     ],
     checklist: [
-      '超大代码文件治理（非阻塞 P3 警告）：单文件源码行数过多（例如超过 500 行、职责混杂的巨型文件）时，必须只报 **P3 非阻塞警告**并给出清晰的按职责拆文件建议，绝不用行数本身把 PR 阻断为 P0/P1/P2。',
+      '超大代码文件治理（非阻塞 P3 警告）：单文件源码行数过多（例如超过 1000 行、职责混杂的巨型文件）时，必须只报 **P3 非阻塞警告**并给出清晰的按职责拆文件建议，绝不用行数本身把 PR 阻断为 P0/P1/P2。',
       '语言特性与生态地道惯用法：当前实现是否逆着语言特性硬写，而存在更地道、更简洁、更安全的语言惯用方案？例如：Go 的小 `interface` / `channel` + `goroutine` / `context.Context` 取消传播 / `defer`；Python 的 `asyncio`（`task.cancel()` + `asyncio.CancelledError` / `asyncio.Event` 停止标志 / `TaskGroup` / `async with` 上下文管理器 / 生成器）；TS 的 `AbortSignal` / 判别联合类型；Rust 的 `Result`/`?` / trait / `CancellationToken`。',
       '更优工程模式与鲁棒性/性能手段：结合场景判断当前实现是否有明显更优的模式来提升鲁棒性或性能——例如应采用**队列-消费者（Worker Pool）**还是**发布-订阅（Pub/Sub）**？应同步直调还是**异步解耦**？高并发/外部限流场景是否应加**令牌桶（Token Bucket）/ 信号量（Semaphore）**限制并发数与速率？异常补偿是否应优先用**惰性恢复（Lazy Recovery）/ 异步读修复（Asynchronous Read Repair）+ 优雅降级（Graceful Degradation）**替代常驻定时扫库进程？',
       '入口函数串联 + 阶段子函数拆分：是否把大量平铺业务步骤全塞进一个巨型函数（God Function）？应提倡拆分为职责单一、输入输出清晰的子函数，再由入口函数像流水线一样串联——确保未来单独优化流程中某一环时，上层调用的输入输出类型保持不变。',

@@ -50,7 +50,7 @@ const VENDOR_OR_CACHE_RE = /(?:^|\/)(?:node_modules|\.venv|venv|__pycache__|\.py
 const SOURCE_CODE_EXT_RE = /\.(?:ts|tsx|js|jsx|mjs|cjs|go|py|rs|java|kt|c|cc|cpp|h|hpp|cs|rb|php|swift|scala)$/i
 
 const MAX_BLOB_BYTES = 2 * 1024 * 1024 // 2 MB
-export const LARGE_SOURCE_FILE_LINE_THRESHOLD = 500
+export const LARGE_SOURCE_FILE_LINE_THRESHOLD = 1000
 
 function maskSecret(raw: string): string {
   const trimmed = raw.trim()
@@ -316,7 +316,7 @@ async function runLargeFileWarningPrepass(
  * Runs deterministic pre-pass for hybrid built-in checks:
  * - `builtin:repo-commit-hygiene`: catches big files, forbidden files, vendor caches, escaping symlinks, conflict markers (short-circuits AI on P0/P1!)
  * - `builtin:secrets-virtual-assets`: catches plaintext secrets in added lines with automatic redaction (short-circuits AI on P0!)
- * - `builtin:code-aesthetics`: emits factual P3 non-blocking warnings for oversized source files (>500 lines), then lets AI run full craftsmanship audit.
+ * - `builtin:code-aesthetics`: emits factual P3 non-blocking warnings for oversized source files (>1000 lines), then lets AI run full craftsmanship audit.
  */
 export async function runHybridDeterministicPrepass(params: {
   shard: ReviewTaskShard

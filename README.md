@@ -46,7 +46,7 @@ rules: .devilci/rules.md
    - `builtin:io-complexity`：**IO 型代码空间与时间复杂度**（真实极端场景下的全量读入 OOM、N+1 IO、缺流式/分页/背压）。
    - `builtin:compute-complexity`：**计算型代码空间与时间复杂度**（真实极端数据规模下的算法退化与内存爆炸，不对小集合虚空索敌）。
 5. **Stage 5 · 工程质感收口（`fail_fast: true`）**
-   - `builtin:code-aesthetics`：**代码美学**（>500 行超大源码文件自动发 **P3 非阻塞警告**；审查语言地道特性与生态惯用法如 Go `interface`/`channel`/`goroutine`、Python `asyncio` `CancelledError`/`Event`/`TaskGroup`；更优架构模式如队列-消费者/发布-订阅/异步/令牌桶限流；反对平铺巨型函数而提倡入口函数串联单一职责阶段函数保持上层类型稳定；反硬编码）。
+   - `builtin:code-aesthetics`：**代码美学**（>1000 行超大源码文件自动发 **P3 非阻塞警告**；审查语言地道特性与生态惯用法如 Go `interface`/`channel`/`goroutine`、Python `asyncio` `CancelledError`/`Event`/`TaskGroup`；更优架构模式如队列-消费者/发布-订阅/异步/令牌桶限流；反对平铺巨型函数而提倡入口函数串联单一职责阶段函数保持上层类型稳定；反硬编码）。
 6. **终审门禁**
    - `builtin:judge`：**独立二审法官**（同时读取源码、PR 正文与 `git log` 提交时间线做白盒反证，疑罪从阻，P3 仅作非阻塞警告）。
 
