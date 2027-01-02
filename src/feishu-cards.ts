@@ -508,7 +508,7 @@ export function buildRunningCard(params: {
     },
     {
       tag: 'markdown',
-      content: `<font color='grey'>devil-ci · 更新于 ${nowHms()} · 各阶段实时同步至 GitHub Checks 与本卡片，完成后推送完整战报</font>`,
+      content: `<font color='grey'>devil-ci · 更新于 ${nowHms()} · 各阶段实时同步至 GitHub Checks 与本卡片，完成后原地更新为完整战报</font>`,
     },
   )
 
@@ -518,7 +518,9 @@ export function buildRunningCard(params: {
       update_multi: true,
       width_mode: 'default',
       summary: {
-        content: `[进行中] PR #${params.prNumber} · ${shortRepoName(params.repo)} (${params.channelLabel})`,
+        content: params.headerStatusOverride
+          ? params.headerStatusOverride.title
+          : `[进行中] PR #${params.prNumber} · ${shortRepoName(params.repo)} (${params.channelLabel})`,
       },
     },
     header: {

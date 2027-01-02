@@ -17,11 +17,16 @@ import { runGeminiReadOnlyAgent } from '../src/gemini-agent.ts'
 import { processMcpJsonRpcMessage } from '../src/mcp-submit.ts'
 import { runOpenAiReadOnlyAgent } from '../src/openai-agent.ts'
 import { parseCheckNameList } from '../src/pr.ts'
-import { ensureSessionCheckout, runPrReportSession, type StagedSessionState } from '../src/staged-pr.ts'
+import {
+  ensureSessionCheckout,
+  runPrReportSession,
+  supersedeOpenSessionsForPr,
+  type StagedSessionState,
+} from '../src/staged-pr.ts'
 import { prepareReviewWorkspace } from '../src/git.ts'
 import { execFile } from 'node:child_process'
 import { promisify } from 'node:util'
-import { access, mkdir } from 'node:fs/promises'
+import { access, chmod, mkdir } from 'node:fs/promises'
 import {
   cleanupSubmitTicket,
   createSubmitTicket,
@@ -727,6 +732,173 @@ test('ensureSessionCheckout lazily recovers deleted checkout worktree with match
     const cancelRes = await runPrReportSession({ sessionId, stateDir, cancelled: true })
     assert.equal(cancelRes.conclusion, 'cancelled')
     await assert.rejects(() => access(workRoot))
+  } finally {
+    await rm(dir, { recursive: true, force: true })
+  }
+})
+
+test('Scheme A single-card Feishu: Report patches Card 1 in place (fallback on patch error) & supersedeOpenSessionsForPr greys out zombie cards', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'devil-single-card-'))
+  const stateDir = join(dir, 'state')
+  const logFile = join(dir, 'lark-calls.jsonl')
+  const fakeLark = join(dir, 'fake-lark.mjs')
+  await writeFile(
+    fakeLark,
+    `#!/usr/bin/env node
+import { appendFileSync } from 'node:fs'
+const args = process.argv.slice(2)
+appendFileSync(${JSON.stringify(logFile)}, JSON.stringify(args) + '\\n')
+if (args.includes('om_fail_patch') && args.includes('patch')) {
+  process.stdout.write(JSON.stringify({ ok: false, error: { message: 'message_not_found' } }))
+  process.exit(0)
+}
+process.stdout.write(JSON.stringify({ ok: true, data: { message_id: 'om_fallback_new' } }))
+`,
+    'utf8',
+  )
+  await chmod(fakeLark, 0o755)
+
+  const makeSession = async (id: string, opts: { prNumber: number; messageId?: string; finalized?: boolean; workRoot?: string }) => {
+    const sessionDir = join(stateDir, 'sessions', id)
+    const workRoot = opts.workRoot ?? join(dir, `work-${id}`)
+    await mkdir(sessionDir, { recursive: true })
+    await mkdir(workRoot, { recursive: true })
+    const st: StagedSessionState = {
+      schema_version: 1,
+      session_id: id,
+      created_at: new Date().toISOString(),
+      started_ms: Date.now(),
+      state_dir: stateDir,
+      session_dir: sessionDir,
+      output_dir: join(sessionDir, 'output'),
+      work_root: workRoot,
+      evidence_dir: join(sessionDir, 'output', 'evidence'),
+      bare_repo_path: dir,
+      checkout_dir: join(workRoot, 'checkout'),
+      repo: 'owner/demo',
+      pr: {
+        repo: 'owner/demo',
+        number: opts.prNumber,
+        title: 'test',
+        body: '',
+        author: 'tester',
+        url: `https://github.com/owner/demo/pull/${opts.prNumber}`,
+        isDraft: false,
+        baseRefName: 'main',
+        headRefName: 'feat',
+        baseSha: '1111111111111111111111111111111111111111',
+        headSha: '2222222222222222222222222222222222222222',
+        changedFiles: 1,
+      },
+      mode: 'nightmare',
+      channel: 'agy-gemini',
+      resolution: {
+        channel: 'agy-gemini',
+        tier: 1,
+        backend: 'agy',
+        label: 'test',
+        prosecutorEffort: 'high',
+        judgeEffort: 'high',
+      },
+      quota_reason: 'ok',
+      merge_policy: { auto: false, method: 'squash', deleteBranch: true },
+      auth_mode: 'gh-cli',
+      publish_status: false,
+      require_github_app: false,
+      auto_merge_flag: false,
+      trigger_label: 'test',
+      gate_context: 'devil-ci / 6. Judge & Gate',
+      active_judge_context: 'devil-ci / 6. Judge & Gate',
+      judge_name: '6. Judge & Gate',
+      pipeline_path: null,
+      rules_path: null,
+      base_sha: '1111111111111111111111111111111111111111',
+      head_sha: '2222222222222222222222222222222222222222',
+      merge_base_sha: '1111111111111111111111111111111111111111',
+      review_tree_sha: '3333333333333333333333333333333333333333',
+      rules_sha256: 'a'.repeat(64),
+      context_sha256: 'b'.repeat(64),
+      merged_rules: '',
+      changed_paths: ['a.txt'],
+      target_only_paths: [],
+      prior_findings: [],
+      existing_comment_rounds: 0,
+      change_profile_summary: '',
+      commit_timeline_summary: '',
+      nearby_docs_summary: '',
+      concurrency: 1,
+      timeout_ms: 10_000,
+      stages: [],
+      stage_progress: [{ id: 's1', name: '1. Delivery', status: 'pending' }],
+      check_run_ids: {},
+      check_run_urls: {},
+      feishu_target: { chatId: 'oc_test' },
+      feishu_message_id: opts.messageId,
+      feishu_finalized: opts.finalized,
+      completed_stages: [],
+      lane_records: [],
+      errors: [],
+      pre_adjudications: {},
+      pre_judge_usages: [],
+      fail_fast_stopped_stage: null,
+    }
+    await writeFile(join(sessionDir, 'session.json'), JSON.stringify(st, null, 2), 'utf8')
+    return { sessionDir, workRoot }
+  }
+
+  try {
+    // 1. Report patches existing Card 1 in place (no duplicate send)
+    await makeSession('run-single-1', { prNumber: 7, messageId: 'om_live_card', finalized: false })
+    const r1 = await runPrReportSession({
+      sessionId: 'run-single-1',
+      stateDir,
+      githubCiResult: 'failure',
+      larkBinary: fakeLark,
+    })
+    assert.equal(r1.conclusion, 'base_ci_failed')
+    assert.equal(r1.feishuDeliveryMode, 'patched')
+    const saved1 = JSON.parse(await readFile(join(stateDir, 'sessions', 'run-single-1', 'session.json'), 'utf8')) as StagedSessionState
+    assert.equal(saved1.feishu_finalized, true)
+
+    // 2. If patch fails, gracefully fall back to sendFeishuCard
+    await makeSession('run-fallback-1', { prNumber: 8, messageId: 'om_fail_patch', finalized: false })
+    const r2 = await runPrReportSession({
+      sessionId: 'run-fallback-1',
+      stateDir,
+      githubCiResult: 'failure',
+      larkBinary: fakeLark,
+    })
+    assert.equal(r2.feishuDeliveryMode, 'sent')
+
+    // 3. supersedeOpenSessionsForPr greys out zombie card for same PR, ignores finalized & other PRs, cleans work_root
+    const zombie = await makeSession('run-zombie-1', { prNumber: 9, messageId: 'om_zombie_card', finalized: false })
+    const otherPr = await makeSession('run-other-pr', { prNumber: 10, messageId: 'om_other_pr', finalized: false })
+    const alreadyDone = await makeSession('run-done-1', { prNumber: 9, messageId: 'om_done_card', finalized: true })
+    const superseded = await supersedeOpenSessionsForPr({
+      stateDir,
+      repo: 'owner/demo',
+      prNumber: 9,
+      currentSessionId: 'run-new-9',
+      larkBinary: fakeLark,
+    })
+    assert.deepEqual(superseded, ['run-zombie-1'])
+    await assert.rejects(() => access(zombie.workRoot))
+    await access(otherPr.workRoot)
+    await access(alreadyDone.workRoot)
+    const zombieSaved = JSON.parse(await readFile(join(zombie.sessionDir, 'session.json'), 'utf8')) as StagedSessionState
+    assert.equal(zombieSaved.feishu_finalized, true)
+    assert.equal(zombieSaved.stage_progress[0]?.status, 'skipped')
+
+    const calls = (await readFile(logFile, 'utf8')).trim().split('\n').map((l) => JSON.parse(l) as string[])
+    // Call 0: patch om_live_card (no send!)
+    assert.ok(calls[0]!.includes('patch') && calls[0]!.includes('om_live_card'))
+    // Call 1 + 2: patch om_fail_patch fails -> fallback +messages-send
+    assert.ok(calls[1]!.includes('patch') && calls[1]!.includes('om_fail_patch'))
+    assert.ok(calls[2]!.includes('+messages-send'))
+    // Call 3: patch om_zombie_card to grey Cancelled (Superseded)
+    assert.ok(calls[3]!.includes('patch') && calls[3]!.includes('om_zombie_card'))
+    assert.match(calls[3]!.join(' '), /Cancelled \(Superseded\)/)
+    assert.equal(calls.length, 4)
   } finally {
     await rm(dir, { recursive: true, force: true })
   }

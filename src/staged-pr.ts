@@ -142,6 +142,7 @@ export type StagedSessionState = {
   feishu_target?: FeishuTarget
   feishu_profile?: string
   feishu_message_id?: string
+  feishu_finalized?: boolean
   completed_stages: number[]
   lane_records: LaneExecutionRecord[]
   errors: string[]
@@ -201,8 +202,9 @@ async function readSessionState(sessionId: string, stateDir: string): Promise<{ 
 async function syncFeishuProgressCard(
   state: StagedSessionState,
   headerOverride?: { title: string; template: 'wathet' | 'green' | 'red' | 'orange' | 'grey' },
-): Promise<void> {
-  if (!state.feishu_message_id || !state.feishu_target) return
+  larkBinary?: string,
+): Promise<boolean> {
+  if (!state.feishu_message_id) return false
   const card = buildRunningCard({
     repo: state.pr.repo,
     prNumber: state.pr.number,
@@ -222,11 +224,113 @@ async function syncFeishuProgressCard(
     stageProgress: state.stage_progress,
     headerStatusOverride: headerOverride,
   })
-  await patchFeishuMessageCard({
-    messageId: state.feishu_message_id,
-    card,
-    larkProfile: state.feishu_profile,
-  }).catch(() => {})
+  try {
+    await patchFeishuMessageCard({
+      messageId: state.feishu_message_id,
+      card,
+      larkBinary,
+      larkProfile: state.feishu_profile,
+    })
+    return true
+  } catch {
+    return false
+  }
+}
+
+/**
+ * Single-card delivery (Scheme A): when a running progress Card 1 already exists (`feishu_message_id`),
+ * patch it IN PLACE into the full final report/error card so one CI run produces only 1 Feishu card
+ * from start to finish. Falls back to `sendFeishuCard` only if no Card 1 exists or patching fails.
+ */
+async function deliverFinalFeishuCard(
+  state: StagedSessionState,
+  card: Record<string, unknown>,
+  larkBinary?: string,
+): Promise<{ sent: boolean; mode: 'patched' | 'sent' | 'none' }> {
+  if (state.feishu_message_id) {
+    try {
+      await patchFeishuMessageCard({
+        messageId: state.feishu_message_id,
+        card,
+        larkBinary,
+        larkProfile: state.feishu_profile,
+      })
+      return { sent: true, mode: 'patched' }
+    } catch {
+      // Fall through to sendFeishuCard so the final report is never dropped.
+    }
+  }
+  if (state.feishu_target) {
+    try {
+      const msgId = await sendFeishuCard({
+        target: state.feishu_target,
+        card,
+        larkBinary,
+        larkProfile: state.feishu_profile,
+      })
+      if (msgId) state.feishu_message_id = msgId
+      return { sent: true, mode: 'sent' }
+    } catch {
+      return { sent: false, mode: 'none' }
+    }
+  }
+  return { sent: false, mode: 'none' }
+}
+
+/**
+ * Supersede any earlier unfinished sessions for the same repo#pr when a new run starts:
+ * - Patches zombie blue progress cards (e.g. runs cancelled mid-Prepare-Workspace before Report ran)
+ *   in place to grey `⚪ Cancelled (Superseded)` so no stale "排队中" cards remain in Feishu.
+ * - Cleans up abandoned worktrees immediately instead of waiting for 24h GC.
+ */
+export async function supersedeOpenSessionsForPr(params: {
+  stateDir: string
+  repo: string
+  prNumber: number
+  currentSessionId: string
+  larkBinary?: string
+}): Promise<string[]> {
+  const sessionsRoot = join(params.stateDir, 'sessions')
+  const entries = await readdir(sessionsRoot, { withFileTypes: true }).catch(() => [])
+  const supersededIds: string[] = []
+  for (const entry of entries) {
+    if (!entry.isDirectory() || entry.name === params.currentSessionId) continue
+    const prevFile = join(sessionsRoot, entry.name, 'session.json')
+    let prev: StagedSessionState
+    try {
+      prev = JSON.parse(await readFile(prevFile, 'utf8')) as StagedSessionState
+    } catch {
+      continue
+    }
+    if (prev.repo !== params.repo || prev.pr?.number !== params.prNumber) continue
+    if (prev.feishu_finalized === true) continue
+    // Protect legacy sessions created before `feishu_finalized` existed that already completed Recheck.
+    if (prev.feishu_finalized === undefined && prev.recheck_result) continue
+
+    for (const p of prev.stage_progress ?? []) {
+      if (p.status === 'running' || p.status === 'pending') {
+        p.status = 'skipped'
+        p.detail = '已被新运行替代'
+      }
+    }
+    if (prev.feishu_message_id) {
+      await syncFeishuProgressCard(
+        prev,
+        {
+          title: `⚪ PR #${prev.pr.number} Cancelled (Superseded) · ${prev.repo.split('/').pop()}`,
+          template: 'grey',
+        },
+        params.larkBinary,
+      )
+    }
+    prev.feishu_finalized = true
+    await atomicWriteSession(prevFile, prev).catch(() => {})
+    if (prev.work_root) {
+      await rm(prev.work_root, { recursive: true, force: true }).catch(() => {})
+    }
+    supersededIds.push(entry.name)
+  }
+  return supersededIds
 }
 
 async function upsertSessionCheck(
@@ -627,7 +731,16 @@ export async function runPrPlanSession(options: {
       })
     }
 
-    // Send Feishu Card 1 (with live stage progress list)
+    // Grey out any earlier unfinished progress cards for the same repo#pr (zombie cards from runs
+    // cancelled mid-Prepare-Workspace) before posting this run's single live card.
+    await supersedeOpenSessionsForPr({
+      stateDir,
+      repo: pr.repo,
+      prNumber: pr.number,
+      currentSessionId: options.sessionId,
+    }).catch(() => {})
+
+    // Send Feishu Card 1 (single card per run: updated in place per stage and transformed in place into final report)
     if (options.feishuTarget) {
       const msgId = await sendFeishuCard({
         target: options.feishuTarget,
@@ -651,7 +764,10 @@ export async function runPrPlanSession(options: {
           stageProgress,
         }),
       }).catch(() => undefined)
-      if (msgId) sessionState.feishu_message_id = msgId
+      if (msgId) {
+        sessionState.feishu_message_id = msgId
+        sessionState.feishu_finalized = false
+      }
     }
 
     await atomicWriteSession(sessionFile, sessionState)
@@ -1298,8 +1414,9 @@ export async function runPrMergeSession(options: {
 }
 
 /**
- * Decoupled Step 7 (`Report`): ALWAYS finalizes Feishu Card 1, pushes final crush-services-grade
- * Feishu Card 2 (including Auto Merge provenance if merged), and cleans up temporary worktree.
+ * Decoupled Step 7 (`Report`): ALWAYS finalizes the single Feishu card IN PLACE (transforming
+ * the live progress Card 1 into the full crush-services-grade final report card, with fallback
+ * to sending a new card only if Card 1 is missing or patch fails) and cleans up temporary worktree.
  */
 export async function runPrReportSession(options: {
   sessionId: string
@@ -1307,13 +1424,15 @@ export async function runPrReportSession(options: {
   githubCiResult?: string
   cancelled?: boolean
   ignoreSelfCheck?: string
+  larkBinary?: string
 }): Promise<{
   sentFeishu: boolean
+  feishuDeliveryMode?: 'patched' | 'sent' | 'none'
   conclusion: string
 }> {
   const stateDir = options.stateDir ?? defaultStateDir()
   const ledgerPath = join(stateDir, 'quota-ledger.json')
-  const { state } = await readSessionState(options.sessionId, stateDir)
+  const { state, sessionFile } = await readSessionState(options.sessionId, stateDir)
   let shouldCleanWorkRoot = false
 
   try {
@@ -1325,11 +1444,21 @@ export async function runPrReportSession(options: {
           p.detail = '已取消'
         }
       }
-      await syncFeishuProgressCard(state, {
-        title: `⚪ PR #${state.pr.number} Cancelled (Superseded) · ${state.pr.repo.split('/').pop()}`,
-        template: 'grey',
-      })
-      return { sentFeishu: Boolean(state.feishu_message_id), conclusion: 'cancelled' }
+      const patched = await syncFeishuProgressCard(
+        state,
+        {
+          title: `⚪ PR #${state.pr.number} Cancelled (Superseded) · ${state.pr.repo.split('/').pop()}`,
+          template: 'grey',
+        },
+        options.larkBinary,
+      )
+      state.feishu_finalized = true
+      await atomicWriteSession(sessionFile, state).catch(() => {})
+      return {
+        sentFeishu: patched,
+        feishuDeliveryMode: patched ? 'patched' : 'none',
+        conclusion: 'cancelled',
+      }
     }
 
     const recheck = state.recheck_result
@@ -1343,25 +1472,25 @@ export async function runPrReportSession(options: {
       const reason = options.githubCiResult && options.githubCiResult !== 'success'
         ? `GitHub CI 基础门禁未通过（${options.githubCiResult}），已跳过 Devil CI AI 审阅`
         : '流程在 Recheck 前终止，未生成二审裁决'
-      await syncFeishuProgressCard(state, {
-        title: `❌ PR #${state.pr.number} Base CI Failed · ${state.pr.repo.split('/').pop()}`,
-        template: 'red',
-      })
-      if (state.feishu_target) {
-        await sendFeishuCard({
-          target: state.feishu_target,
-          larkProfile: state.feishu_profile,
-          card: buildErrorCard({
-            repo: state.pr.repo,
-            prNumber: state.pr.number,
-            headSha: state.pr.headSha,
-            channelLabel: state.resolution.label,
-            errorMessage: reason,
-            actionsRunUrl: state.actions_run_url,
-          }),
-        }).catch(() => {})
+      const delivery = await deliverFinalFeishuCard(
+        state,
+        buildErrorCard({
+          repo: state.pr.repo,
+          prNumber: state.pr.number,
+          headSha: state.pr.headSha,
+          channelLabel: state.resolution.label,
+          errorMessage: reason,
+          actionsRunUrl: state.actions_run_url,
+        }),
+        options.larkBinary,
+      )
+      state.feishu_finalized = true
+      await atomicWriteSession(sessionFile, state).catch(() => {})
+      return {
+        sentFeishu: delivery.sent,
+        feishuDeliveryMode: delivery.mode,
+        conclusion: 'base_ci_failed',
       }
-      return { sentFeishu: Boolean(state.feishu_target), conclusion: 'base_ci_failed' }
     }
 
     const { verdict, comment_url: commentUrl, check_run_url: checkRunUrl, judge_duration_ms: judgeDurationMs } = recheck
@@ -1373,18 +1502,8 @@ export async function runPrReportSession(options: {
       judgeProg.detail = '已自动合并'
     }
 
-    await syncFeishuProgressCard(state, {
-      title: verdict.conclusion === 'pass'
-        ? (mergeResult?.merged
-          ? `✅ PR #${state.pr.number} Merged · ${state.pr.repo.split('/').pop()}`
-          : `✅ PR #${state.pr.number} Devil CI Passed · ${state.pr.repo.split('/').pop()}`)
-        : verdict.conclusion === 'blocked'
-          ? `🛑 PR #${state.pr.number} Devil CI Blocked · ${state.pr.repo.split('/').pop()}`
-          : `⚠️ PR #${state.pr.number} Devil CI Error · ${state.pr.repo.split('/').pop()}`,
-      template: verdict.conclusion === 'pass' ? 'green' : verdict.conclusion === 'blocked' ? 'red' : 'orange',
-    })
-
-    if (state.feishu_target) {
+    let delivery: { sent: boolean; mode: 'patched' | 'sent' | 'none' } = { sent: false, mode: 'none' }
+    if (state.feishu_message_id || state.feishu_target) {
       const [baseChecks, quotaAfter] = await Promise.all([
         fetchBaseChecksForCommit({
           repo: state.pr.repo,
@@ -1460,10 +1579,9 @@ export async function runPrReportSession(options: {
         detailsUrl: checkRunUrl ?? commentUrl,
       })
 
-      await sendFeishuCard({
-        target: state.feishu_target,
-        larkProfile: state.feishu_profile,
-        card: buildResultCard({
+      delivery = await deliverFinalFeishuCard(
+        state,
+        buildResultCard({
           pr: state.pr,
           resolution: state.resolution,
           verdict,
@@ -1477,10 +1595,13 @@ export async function runPrReportSession(options: {
           baseChecks,
           stageSummaries,
         }),
-      }).catch(() => {})
+        options.larkBinary,
+      )
     }
 
-    return { sentFeishu: Boolean(state.feishu_target), conclusion: verdict.conclusion }
+    state.feishu_finalized = true
+    await atomicWriteSession(sessionFile, state).catch(() => {})
+    return { sentFeishu: delivery.sent, feishuDeliveryMode: delivery.mode, conclusion: verdict.conclusion }
   } finally {
     if (shouldCleanWorkRoot) {
       await rm(state.work_root, { recursive: true, force: true }).catch(() => {})
