@@ -380,8 +380,17 @@ export function buildApprovalCard(params: {
   }
 }
 
+export type RunningStageProgress = {
+  id: string
+  name: string
+  status: 'pending' | 'running' | 'passed' | 'blocked' | 'skipped' | 'error'
+  durationMs?: number
+  detail?: string
+}
+
 /**
- * Card 1 (Lifecycle Start): Clean progress notification when Devil CI starts running.
+ * Card 1 (Lifecycle Start): Clean progress notification when Devil CI starts running,
+ * with live per-stage status rows updated in place via Feishu `im messages patch`.
  */
 export function buildRunningCard(params: {
   repo: string
@@ -400,12 +409,17 @@ export function buildRunningCard(params: {
   mergePolicy?: PipelineMergePolicy
   actionsRunUrl?: string
   prUrl?: string
+  stageProgress?: RunningStageProgress[]
+  headerStatusOverride?: { title: string; template: 'wathet' | 'green' | 'red' | 'orange' }
 }): Record<string, unknown> {
   const isAuto = params.autoDispatched === true
   const prUrl = params.prUrl ?? `https://github.com/${params.repo}/pull/${params.prNumber}`
-  const title = isAuto
-    ? `🚀 PR #${params.prNumber} Devil CI Started · ${shortRepoName(params.repo)}`
-    : `🚀 PR #${params.prNumber} Devil CI Running · ${shortRepoName(params.repo)}`
+  const title = params.headerStatusOverride?.title ?? (
+    isAuto
+      ? `🚀 PR #${params.prNumber} Devil CI Started · ${shortRepoName(params.repo)}`
+      : `🚀 PR #${params.prNumber} Devil CI Running · ${shortRepoName(params.repo)}`
+  )
+  const template = params.headerStatusOverride?.template ?? 'wathet'
   const tierPrefix = params.channelTier ? `#${params.channelTier} ` : ''
   const triggerText = params.triggerLabel
     ?? (params.actionsRunUrl ? 'Self-Hosted Actions · 0a~0d Passed' : isAuto ? 'Auto-Dispatch · Base CI Passed' : '人工审批触发')
@@ -429,6 +443,44 @@ export function buildRunningCard(params: {
       `**${tierPrefix}${params.channelLabel}**${params.quotaReason ? ` <font color='grey'>(${params.quotaReason})</font>` : ''}`,
     ),
     kvRow('Merge Policy', fmtMergePolicy(params.mergePolicy)),
+  )
+
+  if (params.stageProgress && params.stageProgress.length > 0) {
+    const lines = ['**实时阶段进度（每关完成自动翻绿）：**']
+    for (const st of params.stageProgress) {
+      const icon = st.status === 'passed'
+        ? '✅'
+        : st.status === 'running'
+          ? '🟡'
+          : st.status === 'blocked'
+            ? '🛑'
+            : st.status === 'error'
+              ? '⚠️'
+              : st.status === 'skipped'
+                ? '⏭️'
+                : '⚪'
+      const dur = typeof st.durationMs === 'number' && st.durationMs > 0 ? ` · ${formatDurationCompact(st.durationMs)}` : ''
+      const stateLabel = st.status === 'passed'
+        ? 'Passed'
+        : st.status === 'running'
+          ? '审阅中...'
+          : st.status === 'blocked'
+            ? 'Blocked'
+            : st.status === 'error'
+              ? 'Error'
+              : st.status === 'skipped'
+                ? 'Skipped'
+                : '排队中'
+      const detailText = st.detail ? ` <font color='grey'>(${st.detail})</font>` : ''
+      lines.push(`${icon} **${st.name}** — ${stateLabel}${dur}${detailText}`)
+    }
+    elements.push(
+      { tag: 'hr' },
+      { tag: 'markdown', content: lines.join('\n') },
+    )
+  }
+
+  elements.push(
     {
       tag: 'column_set',
       flex_mode: 'none',
@@ -456,7 +508,7 @@ export function buildRunningCard(params: {
     },
     {
       tag: 'markdown',
-      content: `<font color='grey'>devil-ci · 开始于 ${nowHms()} · 各阶段实时同步至 GitHub Checks，完成后推送完整战报</font>`,
+      content: `<font color='grey'>devil-ci · 更新于 ${nowHms()} · 各阶段实时同步至 GitHub Checks 与本卡片，完成后推送完整战报</font>`,
     },
   )
 
@@ -466,12 +518,12 @@ export function buildRunningCard(params: {
       update_multi: true,
       width_mode: 'default',
       summary: {
-        content: `[已开跑] PR #${params.prNumber} · ${shortRepoName(params.repo)} (${params.channelLabel})`,
+        content: `[进行中] PR #${params.prNumber} · ${shortRepoName(params.repo)} (${params.channelLabel})`,
       },
     },
     header: {
       title: { tag: 'plain_text', content: title },
-      template: 'wathet',
+      template,
     },
     body: {
       direction: 'vertical',

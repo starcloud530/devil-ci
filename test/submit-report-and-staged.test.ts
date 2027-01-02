@@ -1,0 +1,501 @@
+import assert from 'node:assert/strict'
+import { spawn } from 'node:child_process'
+import { createServer } from 'node:http'
+import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { dirname, join, resolve } from 'node:path'
+import test from 'node:test'
+import { fileURLToPath } from 'node:url'
+
+import { buildRunningCard } from '../src/feishu-cards.ts'
+import { runGeminiReadOnlyAgent } from '../src/gemini-agent.ts'
+import { processMcpJsonRpcMessage } from '../src/mcp-submit.ts'
+import { runOpenAiReadOnlyAgent } from '../src/openai-agent.ts'
+import {
+  cleanupSubmitTicket,
+  createSubmitTicket,
+  formatSubmissionFailureDiagnostics,
+  handleSubmitReportCall,
+  readAcceptedSubmission,
+} from '../src/submit-report.ts'
+import type { ReviewTaskShard } from '../src/types.ts'
+import { collectJudgeReportErrors, collectProsecutorReportErrors } from '../src/validate.ts'
+
+const HERE = dirname(fileURLToPath(import.meta.url))
+const REPO_ROOT = HERE.endsWith(join('dist', 'test')) ? resolve(HERE, '..', '..') : resolve(HERE, '..')
+const CLI_JS = join(REPO_ROOT, 'dist', 'src', 'cli.js')
+const PROSECUTOR_SCHEMA = join(REPO_ROOT, 'schemas', 'prosecutor-report.schema.json')
+
+const RULES_SHA = 'a'.repeat(64)
+const CONTEXT_SHA = 'b'.repeat(64)
+
+function sampleShard(): ReviewTaskShard {
+  return {
+    lane: 'repo-commit-hygiene',
+    stepName: '1a. Repo & Commit Hygiene',
+    stageId: 'stage-1',
+    shardIndex: 0,
+    totalShards: 1,
+    assignedPaths: ['src/app.ts', 'src/db.ts'],
+    priorFindings: [
+      {
+        id: 'prior-1',
+        lane: 'repo-commit-hygiene',
+        path: 'src/app.ts',
+        line: 10,
+        priority: 1,
+        title: 'Old leak',
+        trigger: 'always',
+        impact: 'secret exposure',
+        evidence: 'src/app.ts:10',
+      },
+    ],
+  }
+}
+
+function validProsecutorPayload() {
+  return {
+    schema_version: 1,
+    lane: 'repo-commit-hygiene',
+    shard_index: 0,
+    rules_sha256: RULES_SHA,
+    context_sha256: CONTEXT_SHA,
+    reviewed_paths: ['src/app.ts', 'src/db.ts'],
+    decision: 'pass',
+    summary: 'All assigned files verified clean.',
+    findings: [],
+    prior_resolutions: [
+      {
+        prior_id: 'prior-1',
+        status: 'resolved',
+        evidence: 'src/app.ts:10 secret removed in current diff',
+      },
+    ],
+  }
+}
+
+test('collectProsecutorReportErrors and collectJudgeReportErrors aggregate ALL 400/409/422 errors in one pass', () => {
+  const shard = sampleShard()
+  const bad = {
+    schema_version: 2,
+    lane: 'wrong-lane',
+    shard_index: 9,
+    rules_sha256: 'bad-rules',
+    context_sha256: 'bad-context',
+    reviewed_paths: ['src/app.ts'], // missing src/db.ts
+    decision: 'changes_requested', // conflicts with empty findings
+    summary: '',
+    findings: [],
+    prior_resolutions: [], // missing prior-1
+    extra_unknown_key: true,
+  }
+  const res = collectProsecutorReportErrors(bad, {
+    shard,
+    rulesSha256: RULES_SHA,
+    contextSha256: CONTEXT_SHA,
+  })
+  assert.equal(res.report, undefined)
+  assert.ok(res.issues.length >= 8, `expected >= 8 aggregated issues, got ${res.issues.length}`)
+  const codes = new Set(res.issues.map((i) => i.code))
+  assert.ok(codes.has('unknown_field'))
+  assert.ok(codes.has('fingerprint_mismatch'))
+  assert.ok(codes.has('incomplete_coverage'))
+  assert.ok(codes.has('missing_prior_resolutions'))
+  const statuses = new Set(res.issues.map((i) => i.statusCode))
+  assert.ok(statuses.has(400))
+  assert.ok(statuses.has(409))
+  assert.ok(statuses.has(422))
+
+  const badJudge = {
+    schema_version: 1,
+    rules_sha256: 'wrong',
+    context_sha256: CONTEXT_SHA,
+    summary: '',
+    adjudications: [
+      {
+        finding_id: 'f-1',
+        verdict: 'dismiss',
+        confidence: 0.9,
+        final_priority: 1,
+        reason: 'looks ok',
+        counter_evidence: null,
+      },
+    ],
+  }
+  const jRes = collectJudgeReportErrors(badJudge, {
+    rulesSha256: RULES_SHA,
+    contextSha256: CONTEXT_SHA,
+    candidateIds: ['f-1', 'f-2'],
+    enforceDismissCounterEvidence: true,
+  })
+  const jCodes = new Set(jRes.issues.map((i) => i.code))
+  assert.ok(jCodes.has('fingerprint_mismatch'))
+  assert.ok(jCodes.has('incomplete_adjudication'))
+  assert.ok(jCodes.has('dismiss_missing_counter_evidence'))
+})
+
+test('handleSubmitReportCall supports multi-attempt self-correction, atomic write, 409 duplicate guard, and 5-attempt exhaustion diagnostics', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'devil-submit-unit-'))
+  const ticketDir = join(dir, 'tickets')
+  try {
+    // 1. Self-correction flow: 2 bad attempts -> 3rd valid -> 4th returns 409 already_submitted
+    const outOk = join(dir, 'ok.report.json')
+    const tOk = await createSubmitTicket({
+      label: 'step-ok',
+      outputJsonPath: outOk,
+      ticketDir,
+      maxAttempts: 5,
+      expected: {
+        kind: 'prosecutor',
+        shard: sampleShard(),
+        rulesSha256: RULES_SHA,
+        contextSha256: CONTEXT_SHA,
+      },
+    })
+
+    const badTicket = await handleSubmitReportCall({ ticketId: '../evil', report: {}, ticketDir })
+    assert.equal(badTicket.status, 400)
+
+    const notFound = await handleSubmitReportCall({ ticketId: 'missing_ticket_123456', report: {}, ticketDir })
+    assert.equal(notFound.status, 404)
+
+    const a1 = await handleSubmitReportCall({
+      ticketId: tOk.ticket_id,
+      report: { ...validProsecutorPayload(), reviewed_paths: ['src/app.ts'], summary: '' },
+      ticketDir,
+    })
+    assert.equal(a1.ok, false)
+    assert.equal(a1.status, 409)
+    assert.equal(a1.attempt, 1)
+    assert.equal(a1.remaining_attempts, 4)
+    assert.ok(a1.aggregated_error_count >= 2)
+
+    const a2 = await handleSubmitReportCall({
+      ticketId: tOk.ticket_id,
+      report: validProsecutorPayload(),
+      ticketDir,
+    })
+    assert.equal(a2.ok, true)
+    assert.equal(a2.status, 200)
+    assert.equal(a2.attempt, 2)
+    const persisted = await readAcceptedSubmission(outOk)
+    assert.ok(persisted && (persisted as { decision?: string }).decision === 'pass')
+
+    const dup = await handleSubmitReportCall({
+      ticketId: tOk.ticket_id,
+      report: validProsecutorPayload(),
+      ticketDir,
+    })
+    assert.equal(dup.ok, false)
+    assert.equal(dup.status, 409)
+    assert.equal(dup.code, 'already_submitted')
+
+    // 2. Exhaustion flow: 5 bad attempts -> submit_attempts_exhausted + formatted diagnostics
+    const outFail = join(dir, 'fail.report.json')
+    const tFail = await createSubmitTicket({
+      label: 'step-exhaust',
+      outputJsonPath: outFail,
+      ticketDir,
+      maxAttempts: 5,
+      expected: {
+        kind: 'prosecutor',
+        shard: sampleShard(),
+        rulesSha256: RULES_SHA,
+        contextSha256: CONTEXT_SHA,
+      },
+    })
+
+    for (let i = 1; i <= 5; i += 1) {
+      const r = await handleSubmitReportCall({
+        ticketId: tFail.ticket_id,
+        report: { ...validProsecutorPayload(), reviewed_paths: ['src/app.ts'] },
+        ticketDir,
+      })
+      assert.equal(r.ok, false)
+      assert.equal(r.attempt, i)
+      assert.equal(r.remaining_attempts, 5 - i)
+      if (i === 5) assert.equal(r.code, 'submit_attempts_exhausted')
+    }
+    const diag = await formatSubmissionFailureDiagnostics(tFail.error_json_path, 'step-exhaust', 'fallback')
+    assert.match(diag, /submit_attempts_exhausted/)
+    assert.match(diag, /5\/5/)
+    assert.match(diag, /HTTP 409/)
+    assert.match(diag, /incomplete_coverage/)
+
+    await cleanupSubmitTicket(tOk.ticket_id, ticketDir)
+    await cleanupSubmitTicket(tFail.ticket_id, ticketDir)
+  } finally {
+    await rm(dir, { recursive: true, force: true })
+  }
+})
+
+test('stdio MCP server (`devil-ci mcp-submit`) completes initialize, tools/list, and submit_report self-correction round-trip', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'devil-mcp-stdio-'))
+  const ticketDir = join(dir, 'tickets')
+  const outJson = join(dir, 'mcp.report.json')
+  try {
+    const ticket = await createSubmitTicket({
+      label: 'mcp-roundtrip',
+      outputJsonPath: outJson,
+      ticketDir,
+      expected: {
+        kind: 'prosecutor',
+        shard: sampleShard(),
+        rulesSha256: RULES_SHA,
+        contextSha256: CONTEXT_SHA,
+      },
+    })
+
+    // Direct JSON-RPC sanity check
+    const listResp = await processMcpJsonRpcMessage({ jsonrpc: '2.0', id: 1, method: 'tools/list' })
+    assert.ok(listResp && Array.isArray((listResp.result as { tools?: unknown[] }).tools))
+
+    // Spawn real stdio subprocess
+    const responses = await new Promise<Array<Record<string, unknown>>>((resolvePromise, rejectPromise) => {
+      const child = spawn(process.execPath, [CLI_JS, 'mcp-submit'], {
+        env: { ...process.env, DEVIL_CI_TICKET_DIR: ticketDir },
+        stdio: ['pipe', 'pipe', 'pipe'],
+      })
+      const lines: Array<Record<string, unknown>> = []
+      let buf = ''
+      child.stdout.on('data', (chunk: Buffer) => {
+        buf += chunk.toString('utf8')
+        let idx = buf.indexOf('\n')
+        while (idx >= 0) {
+          const line = buf.slice(0, idx).trim()
+          buf = buf.slice(idx + 1)
+          if (line) lines.push(JSON.parse(line) as Record<string, unknown>)
+          idx = buf.indexOf('\n')
+        }
+      })
+      child.on('error', rejectPromise)
+      child.on('close', (code) => {
+        if (code !== 0) rejectPromise(new Error(`mcp-submit exited with ${code}`))
+        else resolvePromise(lines)
+      })
+
+      const msgs = [
+        { jsonrpc: '2.0', id: 1, method: 'initialize', params: { protocolVersion: '2024-11-05' } },
+        { jsonrpc: '2.0', method: 'notifications/initialized' },
+        { jsonrpc: '2.0', id: 2, method: 'tools/list' },
+        {
+          jsonrpc: '2.0',
+          id: 3,
+          method: 'tools/call',
+          params: {
+            name: 'submit_report',
+            arguments: {
+              ticket_id: ticket.ticket_id,
+              report: { ...validProsecutorPayload(), reviewed_paths: ['src/app.ts'] },
+            },
+          },
+        },
+        {
+          jsonrpc: '2.0',
+          id: 4,
+          method: 'tools/call',
+          params: {
+            name: 'submit_report',
+            arguments: {
+              ticket_id: ticket.ticket_id,
+              report: validProsecutorPayload(),
+            },
+          },
+        },
+      ]
+      child.stdin.end(msgs.map((m) => JSON.stringify(m)).join('\n') + '\n')
+    })
+
+    assert.equal(responses.length, 4) // notification gets no reply
+    const badCall = responses[2]!.result as { isError?: boolean; content: Array<{ text: string }> }
+    assert.equal(badCall.isError, true)
+    const badPayload = JSON.parse(badCall.content[0]!.text) as { status: number; code: string }
+    assert.equal(badPayload.status, 409)
+    assert.equal(badPayload.code, 'incomplete_coverage')
+
+    const okCall = responses[3]!.result as { isError?: boolean; content: Array<{ text: string }> }
+    assert.equal(okCall.isError, false)
+    const okPayload = JSON.parse(okCall.content[0]!.text) as { ok: boolean; status: number }
+    assert.equal(okPayload.ok, true)
+    assert.equal(okPayload.status, 200)
+
+    const saved = JSON.parse(await readFile(outJson, 'utf8')) as { decision: string }
+    assert.equal(saved.decision, 'pass')
+  } finally {
+    await rm(dir, { recursive: true, force: true })
+  }
+})
+
+test('OpenAI and Gemini native agents self-correct via submit_report tool and abort Fail-Closed on 5 consecutive failures', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'devil-native-submit-'))
+  const checkoutDir = join(dir, 'repo')
+  const prevTicketDir = process.env.DEVIL_CI_TICKET_DIR
+  process.env.DEVIL_CI_TICKET_DIR = join(dir, 'tickets')
+  await writeFile(join(dir, 'dummy.txt'), 'ok\n').catch(() => {})
+
+  let openaiTurn = 0
+  let geminiTurn = 0
+  let openaiMode: 'self-correct' | 'exhaust' = 'self-correct'
+  let currentTicketId = ''
+
+  const server = createServer((req, res) => {
+    const chunks: Buffer[] = []
+    req.on('data', (c: Buffer) => chunks.push(c))
+    req.on('end', () => {
+      const url = req.url ?? ''
+      res.setHeader('Content-Type', 'application/json')
+      if (url.includes('/responses')) {
+        openaiTurn += 1
+        const badReport = { ...validProsecutorPayload(), reviewed_paths: ['src/app.ts'] }
+        const reportToSend = openaiMode === 'self-correct' && openaiTurn >= 2 ? validProsecutorPayload() : badReport
+        res.end(JSON.stringify({
+          id: `resp_${openaiTurn}`,
+          model: 'gpt-6.2-sol',
+          output: [
+            {
+              type: 'function_call',
+              call_id: `call_${openaiTurn}`,
+              name: 'submit_report',
+              arguments: JSON.stringify({ ticket_id: currentTicketId, report: reportToSend }),
+            },
+          ],
+          usage: { input_tokens: 100, output_tokens: 50 },
+        }))
+        return
+      }
+      if (url.includes(':generateContent')) {
+        geminiTurn += 1
+        const reportToSend = geminiTurn >= 2
+          ? validProsecutorPayload()
+          : { ...validProsecutorPayload(), summary: '', reviewed_paths: ['src/app.ts'] }
+        res.end(JSON.stringify({
+          candidates: [{
+            finishReason: 'STOP',
+            content: {
+              role: 'model',
+              parts: [{
+                functionCall: {
+                  id: `gcall_${geminiTurn}`,
+                  name: 'submit_report',
+                  args: { ticket_id: currentTicketId, report: reportToSend },
+                },
+              }],
+            },
+          }],
+          usageMetadata: { promptTokenCount: 120, candidatesTokenCount: 40 },
+        }))
+        return
+      }
+      res.statusCode = 404
+      res.end('{}')
+    })
+  })
+
+  await new Promise<void>((r) => server.listen(0, '127.0.0.1', () => r()))
+  const addr = server.address() as { port: number }
+  const baseUrl = `http://127.0.0.1:${addr.port}`
+
+  try {
+    await import('node:fs/promises').then((fs) => fs.mkdir(checkoutDir, { recursive: true }))
+
+    // 1) OpenAI self-corrects on attempt 2
+    const t1 = await createSubmitTicket({
+      label: 'oai-sc',
+      outputJsonPath: join(dir, 'oai-ok.json'),
+      expected: { kind: 'prosecutor', shard: sampleShard(), rulesSha256: RULES_SHA, contextSha256: CONTEXT_SHA },
+    })
+    currentTicketId = t1.ticket_id
+    openaiTurn = 0
+    openaiMode = 'self-correct'
+    const oaiOk = await runOpenAiReadOnlyAgent({
+      checkoutDir,
+      workDir: join(dir, 'work-oai-ok'),
+      schemaPath: PROSECUTOR_SCHEMA,
+      outputJsonPath: t1.output_json_path,
+      prompt: 'test',
+      apiKey: 'sk-test-1234567890',
+      apiBaseUrl: baseUrl,
+      timeoutMs: 10_000,
+      label: 'oai-sc',
+      submitTicket: t1,
+    })
+    assert.equal(openaiTurn, 2)
+    assert.equal((oaiOk.rawJson as { decision: string }).decision, 'pass')
+
+    // 2) OpenAI exhausts 5/5 attempts -> Fail-Closed with HTTP 409 diagnostic
+    const t2 = await createSubmitTicket({
+      label: 'oai-exhaust',
+      outputJsonPath: join(dir, 'oai-fail.json'),
+      expected: { kind: 'prosecutor', shard: sampleShard(), rulesSha256: RULES_SHA, contextSha256: CONTEXT_SHA },
+    })
+    currentTicketId = t2.ticket_id
+    openaiTurn = 0
+    openaiMode = 'exhaust'
+    await assert.rejects(
+      () => runOpenAiReadOnlyAgent({
+        checkoutDir,
+        workDir: join(dir, 'work-oai-fail'),
+        schemaPath: PROSECUTOR_SCHEMA,
+        outputJsonPath: t2.output_json_path,
+        prompt: 'test',
+        apiKey: 'sk-test-1234567890',
+        apiBaseUrl: baseUrl,
+        timeoutMs: 10_000,
+        label: 'oai-exhaust',
+        submitTicket: t2,
+      }),
+      /submit_attempts_exhausted.*5\/5.*HTTP 409/,
+    )
+    assert.equal(openaiTurn, 5)
+
+    // 3) Gemini self-corrects on attempt 2
+    const t3 = await createSubmitTicket({
+      label: 'gem-sc',
+      outputJsonPath: join(dir, 'gem-ok.json'),
+      expected: { kind: 'prosecutor', shard: sampleShard(), rulesSha256: RULES_SHA, contextSha256: CONTEXT_SHA },
+    })
+    currentTicketId = t3.ticket_id
+    geminiTurn = 0
+    const gemOk = await runGeminiReadOnlyAgent({
+      checkoutDir,
+      workDir: join(dir, 'work-gem-ok'),
+      schemaPath: PROSECUTOR_SCHEMA,
+      outputJsonPath: t3.output_json_path,
+      prompt: 'test',
+      apiKey: 'AIza-test-1234567890',
+      apiBaseUrl: baseUrl,
+      timeoutMs: 10_000,
+      label: 'gem-sc',
+      submitTicket: t3,
+    })
+    assert.equal(geminiTurn, 2)
+    assert.equal((gemOk.rawJson as { decision: string }).decision, 'pass')
+  } finally {
+    server.close()
+    if (prevTicketDir === undefined) delete process.env.DEVIL_CI_TICKET_DIR
+    else process.env.DEVIL_CI_TICKET_DIR = prevTicketDir
+    await rm(dir, { recursive: true, force: true })
+  }
+})
+
+test('buildRunningCard renders live per-stage progress rows for Feishu PATCH updates', () => {
+  const card = buildRunningCard({
+    repo: 'owner/demo',
+    prNumber: 42,
+    prTitle: 'feat: live streaming progress',
+    headSha: 'abcdef1234567890',
+    channelLabel: '反重力 Gemini Neon High',
+    channelTier: 1,
+    autoDispatched: true,
+    stageProgress: [
+      { id: 's1', name: 'Stage 1: Delivery', status: 'passed', durationMs: 38_000, detail: '0 阻断' },
+      { id: 's2', name: 'Stage 2: Security', status: 'running', detail: '2 项审阅中' },
+      { id: 's3', name: 'Stage 3: Bug', status: 'pending' },
+    ],
+  })
+  const json = JSON.stringify(card)
+  assert.match(json, /实时阶段进度/)
+  assert.match(json, /✅ \*\*Stage 1: Delivery\*\* — Passed · 38s/)
+  assert.match(json, /🟡 \*\*Stage 2: Security\*\* — 审阅中\.\.\./)
+  assert.match(json, /⚪ \*\*Stage 3: Bug\*\* — 排队中/)
+})

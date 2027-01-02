@@ -134,6 +134,30 @@ export function formatUntrustedPrBlock(prBackground?: PrBackground): string {
   ].join('\n')
 }
 
+function buildProsecutorSubmitInstructions(ticketId: string, maxAttempts: number): string[] {
+  return [
+    '',
+    '## 报告提交协议（强制调用 submit_report 工具，每步最多 5 次自纠）',
+    `- 本步骤专属提交票据：\`submit_ticket_id = "${ticketId}"\`（最大提交尝试次数：${maxAttempts} 次）。`,
+    '- 审查完所有分配路径后，**必须调用工具 `submit_report`**（传入 `{ "ticket_id": "' + ticketId + '", "report": { ... } }`），不要只在纯文本里打印报告。',
+    '- `report` 必须严格包含以下 10 个顶层字段（禁止额外字段）：',
+    '  `schema_version` (固定为 `1`), `lane` (字符串), `shard_index` (整数), `rules_sha256` (字符串), `context_sha256` (字符串), `reviewed_paths` (字符串数组，100% 覆盖全部必审路径), `decision` (`"pass"` | `"changes_requested"` | `"needs_review"`), `summary` (非空字符串), `findings` (数组，每项含 `id`, `path`, `line`>=1, `priority` 0..3, `category`, `title`, `trigger`, `impact`, `evidence`, `required_fix`, `missing_test` string|null), `prior_resolutions` (数组，每项含 `prior_id`, `status`, `evidence`)。',
+    '- 工具会立即校验并返回结果：若 `ok: false`（HTTP 400/409/422 且一次聚合所有错误），请一次性修正全部错误后重试 `submit_report`；若 `ok: true`（HTTP 200），报告已原子落盘，请立即停止工具调用并简短回复 `SUBMITTED`。',
+  ]
+}
+
+function buildJudgeSubmitInstructions(ticketId: string, maxAttempts: number): string[] {
+  return [
+    '',
+    '## 裁决提交协议（强制调用 submit_report 工具，每步最多 5 次自纠）',
+    `- 本步骤专属提交票据：\`submit_ticket_id = "${ticketId}"\`（最大提交尝试次数：${maxAttempts} 次）。`,
+    '- 核验完所有候选指控后，**必须调用工具 `submit_report`**（传入 `{ "ticket_id": "' + ticketId + '", "report": { ... } }`），不要只在纯文本里打印裁决。',
+    '- `report` 必须严格包含以下 5 个顶层字段（禁止额外字段）：',
+    '  `schema_version` (固定为 `1`), `rules_sha256` (字符串), `context_sha256` (字符串), `summary` (非空字符串), `adjudications` (数组，每项含 `finding_id`, `verdict` `"block"|"dismiss"|"insufficient"`, `confidence` 0..1, `final_priority` 0..3, `reason`, `counter_evidence` string|null；驳回 P0/P1 时 `counter_evidence` 必须写出 >=8 字符的具体文件行号反证)。',
+    '- 若 `submit_report` 返回 `ok: false`（HTTP 400/409/422 聚合错误），请一次性修正全部错误后重试；返回 `ok: true`（HTTP 200）后请立即停止工具调用并简短回复 `SUBMITTED`。',
+  ]
+}
+
 export function buildProsecutorPrompt(input: {
   shard: ReviewTaskShard
   mode: DevilMode
@@ -149,6 +173,8 @@ export function buildProsecutorPrompt(input: {
   commitTimelineSummary?: string
   nearbyDocsSummary?: string
   prBackground?: PrBackground
+  submitTicketId?: string
+  maxSubmitAttempts?: number
 }): string {
   const mission = resolveShardMission(input.shard)
   const idPrefix = `${input.shard.lane}-s${input.shard.shardIndex}`
@@ -168,7 +194,12 @@ export function buildProsecutorPrompt(input: {
     '- 你处于只读沙箱，严禁修改任何文件，严禁尝试 git commit/checkout/reset，严禁运行会改写工作区的命令。',
     '- 你可以自由使用只读命令阅读任意源码、运行 `git diff` / `git show` / `git log` / `git grep` 追踪完整上下游调用链。',
     '- 请务必核对 `git diff <mergeBaseSha> <headSha> -- <path>` 以及当前 checkout 中的完整合入态源码（test-merge tree）。',
-    '- 最终只能输出符合 `--output-schema` 要求的纯 JSON 对象，不要夹带 Markdown 围栏或多余说明。',
+    ...(input.submitTicketId
+      ? ['- 严禁通过写文件绕过提交流程；必须通过 `submit_report` 工具提交结构化报告并获得 HTTP 200 确认。']
+      : ['- 最终只能输出符合 `--output-schema` 要求的纯 JSON 对象，不要夹带 Markdown 围栏或多余说明。']),
+    ...(input.submitTicketId
+      ? buildProsecutorSubmitInstructions(input.submitTicketId, input.maxSubmitAttempts ?? 5)
+      : []),
     '',
     '## 本轮冻结上下文（原样写入输出 JSON 对应字段）',
     `- lane: "${input.shard.lane}"`,
@@ -241,6 +272,8 @@ export function buildJudgePrompt(input: {
   prBackground?: PrBackground
   commitTimelineSummary?: string
   candidates: Array<{ lane: ReviewLane; finding: Finding }>
+  submitTicketId?: string
+  maxSubmitAttempts?: number
 }): string {
   const sections: string[] = [
     '你是 Devil CI 的【独立二审法官 / 误报过滤器（Adjudicator）】。',
@@ -252,6 +285,9 @@ export function buildJudgePrompt(input: {
     '3. 若触发路径在当前合入态源码中**确实可达且构成真实缺陷/协议不一致/未完成 PR 需求/缺合理说明的未测逻辑/安全与虚拟资产漏洞/真实极端复杂度问题**，判 `block` 并给出准确 `confidence`（0~1）与 `final_priority`（0~3）。',
     '4. 若因信息不足无法证实也无法证伪，必须判 `insufficient`，绝不要猜！在 Devil 模式下，P0/P1 的 `insufficient` 默认仍阻断（宁可拦截也不放过潜在炸弹）。',
     '5. 严禁修改任何文件；必须为候选列表中的**每一条** `finding_id` 输出裁决，一条都不能漏。',
+    ...(input.submitTicketId
+      ? buildJudgeSubmitInstructions(input.submitTicketId, input.maxSubmitAttempts ?? 5)
+      : []),
     '',
     '## 本轮冻结指纹（原样写入输出 JSON）',
     `- mode: ${input.mode}`,

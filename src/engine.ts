@@ -20,6 +20,12 @@ import { filterPathsForStep, loadBaseLockedPipeline } from './pipeline.ts'
 import { buildJudgePrompt, buildProsecutorPrompt } from './prompts.ts'
 import { renderLaneSummary, renderMarkdownReport } from './render.ts'
 import { buildReviewPlan, composeMergedRules, partitionPaths, selectActiveLanes } from './routing.ts'
+import {
+  cleanupSubmitTicket,
+  createSubmitTicket,
+  DEFAULT_MAX_SUBMIT_ATTEMPTS,
+  type SubmitTicket,
+} from './submit-report.ts'
 import type {
   DevilReviewOptions,
   DevilVerdict,
@@ -41,8 +47,8 @@ import {
 
 const HERE = dirname(fileURLToPath(import.meta.url))
 const REPO_ROOT = HERE.endsWith(join('dist', 'src')) ? resolve(HERE, '..', '..') : resolve(HERE, '..')
-const PROSECUTOR_SCHEMA = join(REPO_ROOT, 'schemas', 'prosecutor-report.schema.json')
-const JUDGE_SCHEMA = join(REPO_ROOT, 'schemas', 'judge-verdict.schema.json')
+export const PROSECUTOR_SCHEMA = join(REPO_ROOT, 'schemas', 'prosecutor-report.schema.json')
+export const JUDGE_SCHEMA = join(REPO_ROOT, 'schemas', 'judge-verdict.schema.json')
 
 async function runPool<T, R>(
   items: readonly T[],
@@ -69,7 +75,7 @@ const LEGACY_STEP_NAMES: Record<string, string> = {
   'security-cost': '5. Security & Cost',
 }
 
-function buildContextEnvelope(
+export function buildContextEnvelope(
   mode: DevilReviewOptions['mode'],
   workspace: Awaited<ReturnType<typeof prepareReviewWorkspace>>,
   priorIds: readonly string[],
@@ -166,7 +172,7 @@ function resolveBackend(options: DevilReviewOptions): 'openai-agent' | 'gemini-a
   return 'openai-agent'
 }
 
-async function invokeReadOnlyReviewer(params: {
+export async function invokeReadOnlyReviewer(params: {
   options: DevilReviewOptions
   checkoutDir: string
   workDir: string
@@ -178,6 +184,7 @@ async function invokeReadOnlyReviewer(params: {
   label: string
   defaultBaseSha: string
   defaultHeadSha: string
+  submitTicket?: SubmitTicket
 }): Promise<{ rawJson: unknown; usage: TokenUsage }> {
   const { options } = params
   const timeoutMs = options.timeoutMs ?? 600_000
@@ -195,6 +202,7 @@ async function invokeReadOnlyReviewer(params: {
       reasoningEffort: params.reasoningEffort,
       timeoutMs,
       label: params.label,
+      submitTicket: params.submitTicket,
       extraEnv: options.extraEnv,
     })
   }
@@ -214,6 +222,7 @@ async function invokeReadOnlyReviewer(params: {
       useLocalLogin: options.codexUseLocalLogin,
       timeoutMs,
       label: params.label,
+      submitTicket: params.submitTicket,
       extraEnv: options.extraEnv,
     })
   }
@@ -232,6 +241,7 @@ async function invokeReadOnlyReviewer(params: {
       label: params.label,
       defaultBaseSha: params.defaultBaseSha,
       defaultHeadSha: params.defaultHeadSha,
+      submitTicket: params.submitTicket,
     })
   }
   return runOpenAiReadOnlyAgent({
@@ -248,10 +258,11 @@ async function invokeReadOnlyReviewer(params: {
     label: params.label,
     defaultBaseSha: params.defaultBaseSha,
     defaultHeadSha: params.defaultHeadSha,
+    submitTicket: params.submitTicket,
   })
 }
 
-async function buildChangeProfileSummary(
+export async function buildChangeProfileSummary(
   workspace: Awaited<ReturnType<typeof prepareReviewWorkspace>>,
 ): Promise<string> {
   if (workspace.changedPaths.length === 0) return '（无变更文件）'
@@ -316,7 +327,7 @@ async function buildChangeProfileSummary(
   return lines.join('\n')
 }
 
-async function buildCommitTimelineSummary(
+export async function buildCommitTimelineSummary(
   workspace: Awaited<ReturnType<typeof prepareReviewWorkspace>>,
 ): Promise<string> {
   const res = await runGit(
@@ -328,7 +339,7 @@ async function buildCommitTimelineSummary(
   return res.stdout.trim().slice(0, 8000)
 }
 
-async function buildNearbyDocsSummary(
+export async function buildNearbyDocsSummary(
   workspace: Awaited<ReturnType<typeof prepareReviewWorkspace>>,
 ): Promise<string> {
   const treeRes = await runGit(
@@ -367,7 +378,7 @@ async function buildNearbyDocsSummary(
   return lines.join('\n')
 }
 
-async function executeShards(
+export async function executeShards(
   plan: readonly ReviewTaskShard[],
   workspace: Awaited<ReturnType<typeof prepareReviewWorkspace>>,
   envCtx: { mergedRules: string; rulesSha256: string; contextSha256: string },
@@ -515,6 +526,18 @@ async function executeShards(
       }
     }
 
+    const submitTicket = await createSubmitTicket({
+      label,
+      outputJsonPath: outJson,
+      maxAttempts: DEFAULT_MAX_SUBMIT_ATTEMPTS,
+      expected: {
+        kind: 'prosecutor',
+        shard,
+        rulesSha256: envCtx.rulesSha256,
+        contextSha256: envCtx.contextSha256,
+      },
+    })
+
     const prompt = buildProsecutorPrompt({
       shard,
       mode: options.mode,
@@ -530,6 +553,8 @@ async function executeShards(
       commitTimelineSummary: extras?.commitTimelineSummary,
       nearbyDocsSummary: extras?.nearbyDocsSummary,
       prBackground: options.prBackground,
+      submitTicketId: submitTicket.ticket_id,
+      maxSubmitAttempts: submitTicket.max_attempts,
     })
     try {
       const execResult = await invokeReadOnlyReviewer({
@@ -544,6 +569,7 @@ async function executeShards(
         label,
         defaultBaseSha: workspace.mergeBaseSha,
         defaultHeadSha: workspace.headSha,
+        submitTicket,
       })
 
       const afterFingerprint = await captureWorkspaceFingerprint(workspace.checkoutDir)
@@ -596,6 +622,8 @@ async function executeShards(
       }
       await recordLaneCompletion(rec)
       return rec
+    } finally {
+      await cleanupSubmitTicket(submitTicket.ticket_id)
     }
   })
 
@@ -676,7 +704,7 @@ export async function runSingleLane(
   }
 }
 
-async function runJudgeAndFinalize(params: {
+export async function runJudgeAndFinalize(params: {
   started: number
   outputDir: string
   workRoot: string
@@ -742,6 +770,18 @@ async function runJudgeAndFinalize(params: {
         judgeName,
       })).catch(() => {})
     }
+    const judgeOutJson = join(evidenceDir, 'judge.report.json')
+    const judgeTicket = await createSubmitTicket({
+      label: 'judge',
+      outputJsonPath: judgeOutJson,
+      maxAttempts: DEFAULT_MAX_SUBMIT_ATTEMPTS,
+      expected: {
+        kind: 'judge',
+        rulesSha256: envCtx.rulesSha256,
+        contextSha256: envCtx.contextSha256,
+        candidateIds: judgeCandidates.map((c) => c.finding.id),
+      },
+    })
     const judgePrompt = buildJudgePrompt({
       mode: options.mode,
       baseSha: workspace.baseSha,
@@ -753,8 +793,9 @@ async function runJudgeAndFinalize(params: {
       prBackground: options.prBackground,
       commitTimelineSummary: params.commitTimelineSummary,
       candidates: judgeCandidates,
+      submitTicketId: judgeTicket.ticket_id,
+      maxSubmitAttempts: judgeTicket.max_attempts,
     })
-    const judgeOutJson = join(evidenceDir, 'judge.report.json')
     try {
       const judgeExec = await invokeReadOnlyReviewer({
         options,
@@ -768,6 +809,7 @@ async function runJudgeAndFinalize(params: {
         label: 'judge',
         defaultBaseSha: workspace.mergeBaseSha,
         defaultHeadSha: workspace.headSha,
+        submitTicket: judgeTicket,
       })
       judgeUsages.push(judgeExec.usage)
 
@@ -787,6 +829,8 @@ async function runJudgeAndFinalize(params: {
     } catch (err: unknown) {
       const message = err instanceof Error ? err.message : String(err)
       errors.push(`judge: ${message}`)
+    } finally {
+      await cleanupSubmitTicket(judgeTicket.ticket_id)
     }
   }
 
@@ -1076,6 +1120,14 @@ export async function runDevilReview(options: DevilReviewOptions): Promise<Devil
           changedPaths: workspace.changedPaths.length,
           activeLanes,
           stepNames,
+          stages: stagePlans
+            .filter((sp) => sp.shards.length > 0)
+            .map((sp) => ({
+              id: sp.stage.id,
+              name: sp.stage.name,
+              stepIds: [...new Set(sp.shards.map((s) => s.lane))],
+              stepNames: [...new Set(sp.shards.map((s) => s.stepName ?? s.lane))],
+            })),
           judgeName: pipeline.judgeName,
           pipelinePath: pipeline.sourcePath,
         })).catch(() => {})
@@ -1121,12 +1173,26 @@ export async function runDevilReview(options: DevilReviewOptions): Promise<Devil
         const { stage, shards } = stagePlans[idx]!
         if (shards.length === 0) continue
 
+        const stageStarted = Date.now()
+        if (options.onStageEvent) {
+          await Promise.resolve(options.onStageEvent({
+            type: 'stage_start',
+            stageId: stage.id,
+            stageName: stage.name,
+            stepCount: new Set(shards.map((s) => s.lane)).size,
+          })).catch(() => {})
+        }
+
         const stageRes = await executeShards(shards, workspace, envCtx, effectiveOptions, workRoot, evidenceDir, promptExtras)
         allRecords.push(...stageRes.records)
         allErrors.push(...stageRes.errors)
         for (const adj of stageRes.autoAdjudications) {
           preAdjudications.set(adj.finding_id, adj)
         }
+
+        let stageStatus: 'passed' | 'blocked' | 'error' = stageRes.errors.length > 0 ? 'error' : 'passed'
+        let stageBlockingCount = 0
+        const stageFindingsCount = stageRes.records.reduce((s, r) => s + (r.report?.findings.length ?? 0), 0)
 
         if (stage.failFast) {
           const stageCandidates: Array<{ lane: ReviewLane; finding: Finding }> = []
@@ -1154,6 +1220,18 @@ export async function runDevilReview(options: DevilReviewOptions): Promise<Devil
                 judgeName: `${pipeline.judgeName} (fail-fast: ${stage.name})`,
               })).catch(() => {})
             }
+            const judgeOutJson = join(evidenceDir, `judge-stage-${stage.id}.report.json`)
+            const stageJudgeTicket = await createSubmitTicket({
+              label: `judge-${stage.id}`,
+              outputJsonPath: judgeOutJson,
+              maxAttempts: DEFAULT_MAX_SUBMIT_ATTEMPTS,
+              expected: {
+                kind: 'judge',
+                rulesSha256: envCtx.rulesSha256,
+                contextSha256: envCtx.contextSha256,
+                candidateIds: unjudgedCandidates.map((c) => c.finding.id),
+              },
+            })
             const judgePrompt = buildJudgePrompt({
               mode: effectiveMode,
               baseSha: workspace.baseSha,
@@ -1165,8 +1243,9 @@ export async function runDevilReview(options: DevilReviewOptions): Promise<Devil
               prBackground: effectiveOptions.prBackground,
               commitTimelineSummary,
               candidates: unjudgedCandidates,
+              submitTicketId: stageJudgeTicket.ticket_id,
+              maxSubmitAttempts: stageJudgeTicket.max_attempts,
             })
-            const judgeOutJson = join(evidenceDir, `judge-stage-${stage.id}.report.json`)
             try {
               const judgeExec = await invokeReadOnlyReviewer({
                 options: effectiveOptions,
@@ -1180,6 +1259,7 @@ export async function runDevilReview(options: DevilReviewOptions): Promise<Devil
                 label: `judge-${stage.id}`,
                 defaultBaseSha: workspace.mergeBaseSha,
                 defaultHeadSha: workspace.headSha,
+                submitTicket: stageJudgeTicket,
               })
               preJudgeUsages.push(judgeExec.usage)
               const postJudgeFp = await captureWorkspaceFingerprint(workspace.checkoutDir)
@@ -1194,21 +1274,50 @@ export async function runDevilReview(options: DevilReviewOptions): Promise<Devil
               for (const adj of validated.adjudications) {
                 preAdjudications.set(adj.finding_id, adj)
               }
-              stageHasBlocking = stageCandidates.some((item) => {
+              stageBlockingCount = stageCandidates.filter((item) => {
                 const adj = preAdjudications.get(item.finding.id) ?? null
                 return evaluateFindingDecision(item, adj, effectiveMode).blocking
-              })
+              }).length
+              stageHasBlocking = stageBlockingCount > 0
             } catch (err: unknown) {
               allErrors.push(`judge-${stage.id}: ${err instanceof Error ? err.message : String(err)}`)
+              stageStatus = 'error'
               stageHasBlocking = true
+            } finally {
+              await cleanupSubmitTicket(stageJudgeTicket.ticket_id)
             }
+          } else {
+            stageBlockingCount = stageCandidates.filter((item) => {
+              const adj = preAdjudications.get(item.finding.id)
+              return adj ? evaluateFindingDecision(item, adj, effectiveMode).blocking : false
+            }).length
+          }
+
+          if (stageStatus !== 'error' && stageBlockingCount > 0) {
+            stageStatus = 'blocked'
+          }
+
+          if (options.onStageEvent) {
+            await Promise.resolve(options.onStageEvent({
+              type: 'stage_done',
+              stageId: stage.id,
+              stageName: stage.name,
+              status: stageStatus,
+              durationMs: Date.now() - stageStarted,
+              blockingCount: stageBlockingCount,
+              findingsCount: stageFindingsCount,
+            })).catch(() => {})
           }
 
           if (stageHasBlocking) {
             failFastStoppedStage = stage.name
             const skippedLanes: Array<{ lane: ReviewLane; stepName: string }> = []
+            const skippedStages: Array<{ id: string; name: string }> = []
             for (let rem = idx + 1; rem < stagePlans.length; rem += 1) {
               const remStage = stagePlans[rem]!
+              if (remStage.shards.length > 0) {
+                skippedStages.push({ id: remStage.stage.id, name: remStage.stage.name })
+              }
               const seenSkipped = new Set<string>()
               for (const remShard of remStage.shards) {
                 allRecords.push({
@@ -1234,10 +1343,21 @@ export async function runDevilReview(options: DevilReviewOptions): Promise<Devil
                 stageId: stage.id,
                 stageName: stage.name,
                 skippedLanes,
+                skippedStages,
               })).catch(() => {})
             }
             break
           }
+        } else if (options.onStageEvent) {
+          await Promise.resolve(options.onStageEvent({
+            type: 'stage_done',
+            stageId: stage.id,
+            stageName: stage.name,
+            status: stageStatus,
+            durationMs: Date.now() - stageStarted,
+            blockingCount: stageBlockingCount,
+            findingsCount: stageFindingsCount,
+          })).catch(() => {})
         }
       }
 

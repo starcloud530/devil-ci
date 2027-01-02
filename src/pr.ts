@@ -76,6 +76,7 @@ export type RunPrReviewOptions = {
   timeoutMs?: number
   stateDir?: string
   onProgress?: (message: string) => void
+  onStageEvent?: (event: DevilStageEvent) => void | Promise<void>
   onStarted?: (info: {
     pr: PrMetadata
     resolution: ChannelResolution
@@ -259,7 +260,7 @@ export async function fetchPrMetadata(
   }
 }
 
-async function ensureBareRepoCache(
+export async function ensureBareRepoCache(
   repo: string,
   baseSha: string,
   headSha: string,
@@ -737,7 +738,7 @@ export async function mergePrDeterministic(params: {
   }
 }
 
-async function fetchBaseChecksForCommit(params: {
+export async function fetchBaseChecksForCommit(params: {
   repo: string
   headSha: string
   stateDir: string
@@ -930,6 +931,9 @@ export async function runPrReview(options: RunPrReviewOptions): Promise<RunPrRev
 
   let activeJudgeContext = gateContext
   const onStageEvent = async (ev: DevilStageEvent): Promise<void> => {
+    if (options.onStageEvent) {
+      await Promise.resolve(options.onStageEvent(ev)).catch(() => {})
+    }
     if (!publishGranular) return
     if (ev.type === 'plan_done') {
       activeJudgeContext = stepStatusContext(ev.judgeName)
