@@ -411,7 +411,7 @@ export function isPendingApprovalCommit(params: {
   const hasActiveDevilCheckRun = params.checkRuns.some((cr) => {
     const name = cr.name ?? ''
     if (name.startsWith('devil-ci /') && cr.conclusion !== 'skipped') return true
-    if (name === 'Devil CI' && (cr.app?.slug === undefined || cr.app.slug === 'github-actions') && cr.conclusion !== 'skipped') {
+    if ((name === 'Devil CI' || name.startsWith('Devil CI /')) && (cr.app?.slug === undefined || cr.app.slug === 'github-actions') && cr.conclusion !== 'skipped') {
       return true
     }
     return false
@@ -779,7 +779,7 @@ export async function fetchBaseChecksForCommit(params: {
 
     const byName = new Map<string, BaseCheckCardItem>()
     for (const cr of raw.check_runs ?? []) {
-      if (!cr.name || cr.name.startsWith('devil-ci /') || skipNames.has(cr.name)) continue
+      if (!cr.name || cr.name.startsWith('devil-ci /') || cr.name.startsWith('Devil CI /') || skipNames.has(cr.name)) continue
       const startedMs = cr.started_at ? Date.parse(cr.started_at) : NaN
       const completedMs = cr.completed_at ? Date.parse(cr.completed_at) : NaN
       const durationMs = Number.isFinite(startedMs) && Number.isFinite(completedMs) && completedMs >= startedMs
