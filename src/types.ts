@@ -215,8 +215,19 @@ export type DevilStageEvent =
     changedPaths: number
     activeLanes: ReviewLane[]
     stepNames: Record<string, string>
+    stages?: Array<{ id: string; name: string; stepIds: string[]; stepNames: string[] }>
     judgeName: string
     pipelinePath: string | null
+  }
+  | { type: 'stage_start'; stageId: string; stageName: string; stepCount: number }
+  | {
+    type: 'stage_done'
+    stageId: string
+    stageName: string
+    status: 'passed' | 'blocked' | 'error' | 'skipped'
+    durationMs: number
+    blockingCount: number
+    findingsCount: number
   }
   | { type: 'lane_start'; lane: ReviewLane; stepName: string }
   | {
@@ -232,7 +243,7 @@ export type DevilStageEvent =
     durationMs: number
     error?: string
   }
-  | { type: 'fail_fast_triggered'; stageId: string; stageName: string; skippedLanes: Array<{ lane: ReviewLane; stepName: string }> }
+  | { type: 'fail_fast_triggered'; stageId: string; stageName: string; skippedLanes: Array<{ lane: ReviewLane; stepName: string }>; skippedStages?: Array<{ id: string; name: string }> }
   | { type: 'judge_start'; candidateCount: number; judgeName: string }
   | { type: 'judge_done'; conclusion: DevilConclusion; blocking: number; dismissed: number; errors: number; judgeName: string }
 
@@ -261,6 +272,7 @@ export type DevilReviewOptions = {
   timeoutMs?: number
   maxPathsPerShard?: number
   maxShardsPerLane?: number
+  maxStepRetries?: number
   concurrency?: number
   skipMergeTree?: boolean
   onlyLane?: ReviewLane

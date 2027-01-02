@@ -1,10 +1,16 @@
 import { spawn } from 'node:child_process'
-import { mkdir, readFile, writeFile } from 'node:fs/promises'
+import { copyFile, mkdir, readFile, writeFile } from 'node:fs/promises'
 import { homedir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
 
 import { parseCodexJsonlUsage, type TokenUsage } from './cost.ts'
 import { isolatedGitEnv } from './git.ts'
+import { resolveDevilCiCliPath } from './mcp-submit.ts'
+import {
+  formatSubmissionFailureDiagnostics,
+  readAcceptedSubmission,
+  type SubmitTicket,
+} from './submit-report.ts'
 
 export type CodexExecOptions = {
   codexBinary: string
@@ -20,6 +26,8 @@ export type CodexExecOptions = {
   useLocalLogin?: boolean
   timeoutMs: number
   label: string
+  submitTicket?: SubmitTicket
+  enableMcpSubmit?: boolean
   extraEnv?: Record<string, string>
 }
 
@@ -37,7 +45,6 @@ export function redactSecrets(text: string, secrets: readonly (string | undefine
     if (!secret || secret.length < 8) continue
     out = out.split(secret).join('[REDACTED]')
   }
-  // Redact generic OpenAI / GitHub token patterns as defense in depth.
   out = out.replace(/\bsk-[A-Za-z0-9_-]{16,}\b/g, 'sk-[REDACTED]')
   out = out.replace(/\bgh[pousr]_[A-Za-z0-9]{16,}\b/g, 'gh_[REDACTED]')
   return out
@@ -84,6 +91,14 @@ export async function runCodexReadOnly(options: CodexExecOptions): Promise<Codex
   const useLocalLogin = options.useLocalLogin === true && !options.apiKey
   const userHome = process.env.HOME || homedir()
   const localCodexHome = process.env.CODEX_HOME || join(userHome, '.codex')
+  const useMcpSubmit = Boolean(
+    options.submitTicket
+    && options.enableMcpSubmit !== false
+    && process.env.DEVIL_CI_DISABLE_MCP_SUBMIT !== '1',
+  )
+  const lastMessageOutPath = useMcpSubmit
+    ? join(workDir, `${options.label}.last-message.txt`)
+    : resolve(options.outputJsonPath)
 
   const env: NodeJS.ProcessEnv = {
     ...isolatedGitEnv(process.env),
@@ -103,6 +118,15 @@ export async function runCodexReadOnly(options: CodexExecOptions): Promise<Codex
 
   const args: string[] = [
     '--ask-for-approval', 'never',
+  ]
+  if (useMcpSubmit) {
+    const cliPath = resolveDevilCiCliPath()
+    args.push(
+      '-c', `mcp_servers.devil_ci_submit.command=${JSON.stringify(process.execPath)}`,
+      '-c', `mcp_servers.devil_ci_submit.args=${JSON.stringify([cliPath, 'mcp-submit'])}`,
+    )
+  }
+  args.push(
     'exec',
     '--sandbox', 'read-only',
     '--skip-git-repo-check',
@@ -110,9 +134,12 @@ export async function runCodexReadOnly(options: CodexExecOptions): Promise<Codex
     '--ephemeral',
     '--no-read-memories',
     '--web-search', 'disabled',
-    '--output-schema', resolve(options.schemaPath),
-    '-o', resolve(options.outputJsonPath),
-  ]
+  )
+  if (!useMcpSubmit) {
+    args.push('--output-schema', resolve(options.schemaPath))
+  }
+  args.push('-o', lastMessageOutPath)
+
   if (!useLocalLogin) {
     args.push('--ignore-user-config')
   }
@@ -148,18 +175,53 @@ export async function runCodexReadOnly(options: CodexExecOptions): Promise<Codex
 
   const durationMs = Date.now() - started
 
+  // If MCP submit_report already validated and atomically wrote outputJsonPath, accept it immediately.
+  if (options.submitTicket) {
+    const submitted = await readAcceptedSubmission(options.submitTicket.output_json_path)
+    if (submitted) {
+      const usage = parseCodexJsonlUsage(stdout, options.model)
+      return { rawJson: submitted, stdoutPath, stderrPath, durationMs, usage }
+    }
+  }
+
+  const preserveFailureLogs = async () => {
+    const evidenceDir = dirname(resolve(options.outputJsonPath))
+    await Promise.all([
+      copyFile(stdoutPath, join(evidenceDir, `${options.label}.failed.stdout.log`)).catch(() => {}),
+      copyFile(stderrPath, join(evidenceDir, `${options.label}.failed.stderr.log`)).catch(() => {}),
+    ])
+  }
+
   if (timedOut) {
-    throw new Error(`codex_timeout: ${options.label} 超时 (${Math.round(options.timeoutMs / 1000)}s)`)
+    await preserveFailureLogs()
+    const fallback = `codex_timeout: ${options.label} 超时 (${Math.round(options.timeoutMs / 1000)}s)`
+    if (options.submitTicket) {
+      throw new Error(await formatSubmissionFailureDiagnostics(options.submitTicket.error_json_path, options.label, fallback))
+    }
+    throw new Error(fallback)
   }
   if (code !== 0) {
+    await preserveFailureLogs()
     const jsonlError = extractCodexJsonlError(stdout)
     const detail = redactSecrets(jsonlError || stderr || stdout, secrets).trim().slice(-600)
-    throw new Error(`codex_failed: ${options.label} 退出码 ${code}${detail ? ` | ${detail}` : ''}`)
+    const fallback = `codex_failed: ${options.label} 退出码 ${code}${detail ? ` | ${detail}` : ''}`
+    if (options.submitTicket) {
+      throw new Error(await formatSubmissionFailureDiagnostics(options.submitTicket.error_json_path, options.label, fallback))
+    }
+    throw new Error(fallback)
+  }
+
+  if (options.submitTicket) {
+    const diag = await formatSubmissionFailureDiagnostics(options.submitTicket.error_json_path, options.label, '')
+    if (diag) {
+      await preserveFailureLogs()
+      throw new Error(diag)
+    }
   }
 
   let rawText: string
   try {
-    rawText = await readFile(options.outputJsonPath, 'utf8')
+    rawText = await readFile(lastMessageOutPath, 'utf8')
   } catch {
     throw new Error(`codex_missing_output: ${options.label} 未生成输出文件 ${options.outputJsonPath}`)
   }
@@ -173,6 +235,13 @@ export async function runCodexReadOnly(options: CodexExecOptions): Promise<Codex
 
   if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
     throw new Error(`codex_invalid_json: ${options.label} 输出不是 JSON 对象`)
+  }
+
+  if (lastMessageOutPath !== resolve(options.outputJsonPath)) {
+    await writeFile(resolve(options.outputJsonPath), JSON.stringify(parsed, null, 2) + '\n', {
+      encoding: 'utf8',
+      mode: 0o600,
+    })
   }
 
   const usage = parseCodexJsonlUsage(stdout, options.model)

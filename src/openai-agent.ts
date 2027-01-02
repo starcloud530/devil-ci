@@ -5,6 +5,12 @@ import { promisify } from 'node:util'
 
 import { estimateCostUsd, type TokenUsage } from './cost.ts'
 import { isolatedGitEnv } from './git.ts'
+import {
+  formatSubmissionFailureDiagnostics,
+  handleSubmitReportCall,
+  readAcceptedSubmission,
+  type SubmitTicket,
+} from './submit-report.ts'
 
 const execFileAsync = promisify(execFile)
 
@@ -23,6 +29,7 @@ export type OpenAiAgentOptions = {
   maxTurns?: number
   defaultBaseSha?: string
   defaultHeadSha?: string
+  submitTicket?: SubmitTicket
 }
 
 export type OpenAiAgentResult = {
@@ -34,6 +41,7 @@ export type OpenAiAgentResult = {
 
 const DEFAULT_MODEL = 'gpt-5.4'
 const MAX_TOOL_OUTPUT_CHARS = 28_000
+const MAX_CONSECUTIVE_TOOL_FAILURES = 5
 
 function truncateToolOutput(text: string, hint?: string): string {
   if (text.length <= MAX_TOOL_OUTPUT_CHARS) return text
@@ -75,8 +83,8 @@ async function execReadOnlyGit(checkoutDir: string, args: string[]): Promise<str
   }
 }
 
-function buildReadOnlyToolDefs() {
-  return [
+function buildReadOnlyToolDefs(includeSubmitTool: boolean) {
+  const defs: Array<Record<string, unknown>> = [
     {
       type: 'function',
       name: 'read_file',
@@ -154,6 +162,25 @@ function buildReadOnlyToolDefs() {
       strict: true,
     },
   ]
+
+  if (includeSubmitTool) {
+    defs.push({
+      type: 'function',
+      name: 'submit_report',
+      description: '提交当前步骤的结构化审阅 JSON 报告并实时运行 Schema、SHA256 指纹与 100% 路径覆盖校验；最多重试 5 次，通过返回 HTTP 200。',
+      parameters: {
+        type: 'object',
+        additionalProperties: false,
+        required: ['ticket_id', 'report'],
+        properties: {
+          ticket_id: { type: 'string', description: '提示词中的 submit_ticket_id' },
+          report: { type: 'object', description: '完整审阅报告 JSON 对象' },
+        },
+      },
+      strict: false,
+    })
+  }
+  return defs
 }
 
 export async function runReadOnlyTool(
@@ -339,9 +366,9 @@ export async function runOpenAiReadOnlyAgent(options: OpenAiAgentOptions): Promi
   const endpoint = `${baseUrl}/responses`
   const model = options.model?.trim() || DEFAULT_MODEL
   const maxTurns = Math.max(2, options.maxTurns ?? 24)
+  const useSubmitTool = Boolean(options.submitTicket)
   const schemaRaw = JSON.parse(await readFile(resolve(options.schemaPath), 'utf8')) as Record<string, unknown>
   const schemaName = typeof schemaRaw.title === 'string' ? schemaRaw.title : 'DevilCiOutput'
-  // Strip $schema meta key for OpenAI strict json_schema compatibility.
   const { $schema: _ignored, ...strictSchema } = schemaRaw
 
   const workDir = resolve(options.workDir)
@@ -350,7 +377,7 @@ export async function runOpenAiReadOnlyAgent(options: OpenAiAgentOptions): Promi
     mkdir(dirname(resolve(options.outputJsonPath)), { recursive: true, mode: 0o700 }),
   ])
 
-  const tools = buildReadOnlyToolDefs()
+  const tools = buildReadOnlyToolDefs(useSubmitTool)
   const controller = new AbortController()
   const timer = setTimeout(() => controller.abort(), Math.max(5_000, options.timeoutMs))
   timer.unref()
@@ -360,35 +387,60 @@ export async function runOpenAiReadOnlyAgent(options: OpenAiAgentOptions): Promi
   let totalOutput = 0
   let resolvedModel = model
   const transcript: Array<Record<string, unknown>> = []
+  let consecutiveToolFailures = 0
+  let lastToolFailureSummary = ''
 
   const systemInstructions = [
     '你正在 Devil CI 严格只读审查沙箱中执行任务。',
     '请主动使用提供的只读工具（git_diff、read_file、grep_code、list_dir、git_show）完整阅读本轮分配的全部变更文件及其上下游源码，不要凭猜测下结论。',
-    '当你完成全部文件核查后，停止调用工具，直接输出严格符合 JSON Schema 的最终 JSON 结果。',
+    useSubmitTool
+      ? '当你完成全部文件核查后，必须调用 submit_report 工具提交结构化报告；若工具返回 HTTP 400/409/422 聚合错误，请一次性修复全部错误后重试（最多 5 次）；收到 HTTP 200 后立即停止。'
+      : '当你完成全部文件核查后，停止调用工具，直接输出严格符合 JSON Schema 的最终 JSON 结果。',
   ].join('\n')
 
   let input: unknown = [{ role: 'user', content: options.prompt }]
   let previousResponseId: string | undefined
 
+  const buildResult = async (parsed: unknown): Promise<OpenAiAgentResult> => {
+    const transcriptPath = join(workDir, `${options.label}.transcript.json`)
+    await writeFile(transcriptPath, JSON.stringify({ model: resolvedModel, turns: transcript }, null, 2) + '\n', { encoding: 'utf8', mode: 0o600 })
+    const { cost, note } = estimateCostUsd(resolvedModel, totalInput, totalCached, totalOutput)
+    return {
+      rawJson: parsed,
+      transcriptPath,
+      durationMs: Date.now() - started,
+      usage: {
+        model: resolvedModel,
+        input_tokens: totalInput,
+        cached_input_tokens: totalCached,
+        output_tokens: totalOutput,
+        estimated_cost_usd: cost,
+        pricing_note: note,
+      },
+    }
+  }
+
   try {
     let finalJsonText = ''
 
     for (let turn = 1; turn <= maxTurns; turn += 1) {
-      const isFinalForcedTurn = turn === maxTurns
+      const isFinalForcedTurn = turn === maxTurns && !useSubmitTool
       const body: Record<string, unknown> = {
         model,
         instructions: systemInstructions,
         input,
         store: true,
-        text: {
+        tools: isFinalForcedTurn ? [] : tools,
+      }
+      if (!useSubmitTool) {
+        body.text = {
           format: {
             type: 'json_schema',
             name: schemaName,
             strict: true,
             schema: strictSchema,
           },
-        },
-        tools: isFinalForcedTurn ? [] : tools,
+        }
       }
       if (previousResponseId) body.previous_response_id = previousResponseId
       if (options.reasoningEffort?.trim()) {
@@ -414,37 +466,144 @@ export async function runOpenAiReadOnlyAgent(options: OpenAiAgentOptions): Promi
 
       if (functionCalls.length === 0) {
         finalJsonText = extractFinalText(res)
+        if (options.submitTicket && finalJsonText) {
+          // If model printed JSON directly without invoking submit_report, try validating via handleSubmitReportCall
+          try {
+            const candidate = JSON.parse(finalJsonText)
+            const submitRes = await handleSubmitReportCall({
+              ticketId: options.submitTicket.ticket_id,
+              report: candidate,
+            })
+            if (submitRes.ok) {
+              const accepted = await readAcceptedSubmission(options.submitTicket.output_json_path)
+              if (accepted) return await buildResult(accepted)
+            }
+            if (submitRes.remaining_attempts > 0 && turn < maxTurns) {
+              input = [{
+                role: 'user',
+                content: `请调用 submit_report 工具提交报告。你直接输出的 JSON 校验未通过：${JSON.stringify(submitRes)}`,
+              }]
+              continue
+            }
+          } catch {
+            // Fall through to normal error handling
+          }
+        }
         break
       }
 
-      // Execute all read-only tool calls in parallel!
-      const toolOutputs = await Promise.all(
-        functionCalls.map(async (call) => {
-          const out = await runReadOnlyTool(call.name!, call.arguments ?? '{}', {
-            checkoutDir: options.checkoutDir,
-            defaultBaseSha: options.defaultBaseSha,
-            defaultHeadSha: options.defaultHeadSha,
-          })
-          return {
+      const toolOutputs: Array<{ type: 'function_call_output'; call_id: string; output: string }> = []
+      let submitAccepted = false
+      let submitExhaustedError: string | null = null
+
+      for (const call of functionCalls) {
+        if (call.name === 'submit_report' && options.submitTicket) {
+          let parsedArgs: Record<string, unknown> = {}
+          let parseFailed = false
+          try {
+            parsedArgs = JSON.parse(call.arguments ?? '{}') as Record<string, unknown>
+          } catch {
+            parseFailed = true
+          }
+          const outcome = parseFailed
+            ? {
+                ok: false,
+                status: 400 as const,
+                code: 'invalid_json_arguments',
+                attempt: 0,
+                max_attempts: options.submitTicket.max_attempts,
+                remaining_attempts: options.submitTicket.max_attempts,
+                aggregated_error_count: 1,
+                errors: [{ statusCode: 400 as const, code: 'invalid_json_arguments', message: 'submit_report 工具参数不是合法 JSON' }],
+                message: 'HTTP 400 invalid_json_arguments: submit_report 参数解析失败',
+              }
+            : await handleSubmitReportCall({
+                ticketId: parsedArgs.ticket_id ?? options.submitTicket.ticket_id,
+                report: parsedArgs.report,
+              })
+          toolOutputs.push({
             type: 'function_call_output',
             call_id: call.call_id!,
-            output: out,
+            output: JSON.stringify(outcome),
+          })
+          if (outcome.ok) {
+            consecutiveToolFailures = 0
+            submitAccepted = true
+            break
           }
-        }),
-      )
+          consecutiveToolFailures += 1
+          lastToolFailureSummary = `submit_report HTTP ${outcome.status} (${outcome.code}): ${outcome.message}`
+          if (outcome.code === 'submit_attempts_exhausted') {
+            submitExhaustedError = await formatSubmissionFailureDiagnostics(
+              options.submitTicket.error_json_path,
+              options.label,
+              lastToolFailureSummary,
+            )
+            break
+          }
+          continue
+        }
+
+        const out = await runReadOnlyTool(call.name!, call.arguments ?? '{}', {
+          checkoutDir: options.checkoutDir,
+          defaultBaseSha: options.defaultBaseSha,
+          defaultHeadSha: options.defaultHeadSha,
+        })
+        if (out.startsWith('error:')) {
+          consecutiveToolFailures += 1
+          lastToolFailureSummary = `${call.name} 失败: ${out.slice(0, 200)}`
+        } else {
+          consecutiveToolFailures = 0
+        }
+        toolOutputs.push({
+          type: 'function_call_output',
+          call_id: call.call_id!,
+          output: out,
+        })
+      }
+
+      if (submitAccepted && options.submitTicket) {
+        const accepted = await readAcceptedSubmission(options.submitTicket.output_json_path)
+        if (accepted) return await buildResult(accepted)
+      }
+
+      if (submitExhaustedError) {
+        throw new Error(submitExhaustedError)
+      }
+
+      if (consecutiveToolFailures >= MAX_CONSECUTIVE_TOOL_FAILURES) {
+        const fallback = `consecutive_tool_failures: ${options.label} 函数调用连续失败 ${consecutiveToolFailures}/${MAX_CONSECUTIVE_TOOL_FAILURES} 次 | ${lastToolFailureSummary}`
+        if (options.submitTicket) {
+          throw new Error(await formatSubmissionFailureDiagnostics(options.submitTicket.error_json_path, options.label, fallback))
+        }
+        throw new Error(fallback)
+      }
 
       if (turn === maxTurns - 1) {
         input = [
           ...toolOutputs,
-          { role: 'user', content: '你已接近工具轮次上限，请立即基于已收集的全部证据输出符合 JSON Schema 的最终结论。' },
+          {
+            role: 'user',
+            content: useSubmitTool
+              ? '你已接近工具轮次上限，请立即调用 submit_report 提交最终审阅报告。'
+              : '你已接近工具轮次上限，请立即基于已收集的全部证据输出符合 JSON Schema 的最终结论。',
+          },
         ]
       } else {
         input = toolOutputs
       }
     }
 
-    const transcriptPath = join(workDir, `${options.label}.transcript.json`)
-    await writeFile(transcriptPath, JSON.stringify({ model: resolvedModel, turns: transcript }, null, 2) + '\n', { encoding: 'utf8', mode: 0o600 })
+    if (options.submitTicket) {
+      const accepted = await readAcceptedSubmission(options.submitTicket.output_json_path)
+      if (accepted) return await buildResult(accepted)
+      const diag = await formatSubmissionFailureDiagnostics(
+        options.submitTicket.error_json_path,
+        options.label,
+        `openai_missing_submission: ${options.label} 未通过 submit_report 提交有效报告`,
+      )
+      throw new Error(diag)
+    }
 
     if (!finalJsonText) {
       throw new Error(`openai_empty_output: ${options.label} 未产出最终 JSON 报告`)
@@ -458,21 +617,7 @@ export async function runOpenAiReadOnlyAgent(options: OpenAiAgentOptions): Promi
     }
 
     await writeFile(resolve(options.outputJsonPath), JSON.stringify(parsed, null, 2) + '\n', { encoding: 'utf8', mode: 0o600 })
-
-    const { cost, note } = estimateCostUsd(resolvedModel, totalInput, totalCached, totalOutput)
-    return {
-      rawJson: parsed,
-      transcriptPath,
-      durationMs: Date.now() - started,
-      usage: {
-        model: resolvedModel,
-        input_tokens: totalInput,
-        cached_input_tokens: totalCached,
-        output_tokens: totalOutput,
-        estimated_cost_usd: cost,
-        pricing_note: note,
-      },
-    }
+    return await buildResult(parsed)
   } finally {
     clearTimeout(timer)
   }

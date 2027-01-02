@@ -68,7 +68,7 @@ if (scenario === 'tamper_checkout' && label.startsWith('prosecutor-correctness')
 }
 
 // Judge handling
-if (label === 'judge' || schemaPath.includes('judge-verdict')) {
+if (label.startsWith('judge') || schemaPath.includes('judge-verdict')) {
   const candMatch = prompt.match(/## 待裁决的候选指控清单\n([\s\S]*)$/)
   const candidates = candMatch ? JSON.parse(candMatch[1].trim()) : []
   const adjudications = candidates.map((entry) => {

@@ -16,31 +16,432 @@ const VALID_PRIOR_STATUS = new Set(['resolved', 'reopened', 'regression', 'not_a
 const VALID_PROSECUTOR_DECISIONS = new Set(['pass', 'changes_requested', 'needs_review'])
 const VALID_JUDGE_VERDICTS = new Set(['block', 'dismiss', 'insufficient'])
 
-function asRecord(value: unknown, label: string): Record<string, unknown> {
-  if (!value || typeof value !== 'object' || Array.isArray(value)) {
-    throw new Error(`schema_invalid: ${label} 必须是 JSON 对象`)
-  }
-  return value as Record<string, unknown>
-}
+const PROSECUTOR_ROOT_KEYS = new Set([
+  'schema_version',
+  'lane',
+  'shard_index',
+  'rules_sha256',
+  'context_sha256',
+  'reviewed_paths',
+  'decision',
+  'summary',
+  'findings',
+  'prior_resolutions',
+])
 
-function reqString(record: Record<string, unknown>, key: string, label: string, allowEmpty = false): string {
-  const val = record[key]
-  if (typeof val !== 'string' || (!allowEmpty && !val.trim())) {
-    throw new Error(`schema_invalid: ${label}.${key} 必须是非空字符串`)
-  }
-  return val
-}
+const FINDING_KEYS = new Set([
+  'id',
+  'path',
+  'line',
+  'priority',
+  'category',
+  'title',
+  'trigger',
+  'impact',
+  'evidence',
+  'required_fix',
+  'missing_test',
+])
 
-function reqPriority(record: Record<string, unknown>, key: string, label: string): FindingPriority {
-  const val = record[key]
-  if (val !== 0 && val !== 1 && val !== 2 && val !== 3) {
-    throw new Error(`schema_invalid: ${label}.${key} 必须是 0..3 的整数`)
-  }
-  return val
+const PRIOR_RESOLUTION_KEYS = new Set(['prior_id', 'status', 'evidence'])
+
+const JUDGE_ROOT_KEYS = new Set([
+  'schema_version',
+  'rules_sha256',
+  'context_sha256',
+  'adjudications',
+  'summary',
+])
+
+const ADJUDICATION_KEYS = new Set([
+  'finding_id',
+  'verdict',
+  'confidence',
+  'final_priority',
+  'reason',
+  'counter_evidence',
+])
+
+export type ValidationStatusCode = 400 | 409 | 422
+
+export type ValidationIssue = {
+  statusCode: ValidationStatusCode
+  code: string
+  field?: string
+  message: string
 }
 
 function normalizePath(p: string): string {
   return p.trim().replace(/^\.\//, '').replace(/\\/g, '/')
+}
+
+function checkUnknownKeys(
+  obj: Record<string, unknown>,
+  allowed: ReadonlySet<string>,
+  prefix: string,
+  issues: ValidationIssue[],
+): void {
+  for (const key of Object.keys(obj)) {
+    if (!allowed.has(key)) {
+      issues.push({
+        statusCode: 422,
+        code: 'unknown_field',
+        field: prefix ? `${prefix}.${key}` : key,
+        message: `${prefix || 'root'} 包含未在 Schema 中声明的多余字段 "${key}"（请删除）`,
+      })
+    }
+  }
+}
+
+function readNonEmptyString(
+  record: Record<string, unknown>,
+  key: string,
+  label: string,
+  issues: ValidationIssue[],
+): string | null {
+  const val = record[key]
+  if (typeof val !== 'string' || !val.trim()) {
+    issues.push({
+      statusCode: 400,
+      code: 'schema_invalid',
+      field: `${label}.${key}`,
+      message: `${label}.${key} 必须是非空字符串`,
+    })
+    return null
+  }
+  return val
+}
+
+function readPriority(
+  record: Record<string, unknown>,
+  key: string,
+  label: string,
+  issues: ValidationIssue[],
+): FindingPriority | null {
+  const val = record[key]
+  if (val !== 0 && val !== 1 && val !== 2 && val !== 3) {
+    issues.push({
+      statusCode: 400,
+      code: 'schema_invalid',
+      field: `${label}.${key}`,
+      message: `${label}.${key} 必须是 0..3 的整数`,
+    })
+    return null
+  }
+  return val
+}
+
+/**
+ * Collects ALL schema, fingerprint, coverage, and prior-debt errors in a single pass
+ * so an agent calling `submit_report` can fix every issue in one self-correction turn.
+ */
+export function collectProsecutorReportErrors(
+  raw: unknown,
+  expected: {
+    shard: ReviewTaskShard
+    rulesSha256: string
+    contextSha256: string
+  },
+): { report?: ProsecutorReport; issues: ValidationIssue[] } {
+  const issues: ValidationIssue[] = []
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+    issues.push({
+      statusCode: 400,
+      code: 'schema_invalid',
+      field: 'prosecutor_report',
+      message: 'prosecutor_report 必须是 JSON 对象',
+    })
+    return { issues }
+  }
+
+  const obj = raw as Record<string, unknown>
+  checkUnknownKeys(obj, PROSECUTOR_ROOT_KEYS, '', issues)
+
+  if (obj.schema_version !== 1) {
+    issues.push({
+      statusCode: 400,
+      code: 'schema_invalid',
+      field: 'schema_version',
+      message: `schema_version 必须为 1（当前: ${String(obj.schema_version)}）`,
+    })
+  }
+
+  const lane = readNonEmptyString(obj, 'lane', 'prosecutor_report', issues) as ReviewLane | null
+  if (lane !== null && lane !== expected.shard.lane) {
+    issues.push({
+      statusCode: 409,
+      code: 'schema_invalid',
+      field: 'lane',
+      message: `lane 不匹配，期望 "${expected.shard.lane}"，实际 "${lane}"`,
+    })
+  }
+
+  const shardIdx = obj.shard_index
+  if (typeof shardIdx !== 'number' || !Number.isInteger(shardIdx)) {
+    issues.push({
+      statusCode: 400,
+      code: 'schema_invalid',
+      field: 'shard_index',
+      message: `shard_index 必须是整数，期望 ${expected.shard.shardIndex}`,
+    })
+  } else if (shardIdx !== expected.shard.shardIndex) {
+    issues.push({
+      statusCode: 409,
+      code: 'schema_invalid',
+      field: 'shard_index',
+      message: `shard_index 不匹配，期望 ${expected.shard.shardIndex}，实际 ${shardIdx}`,
+    })
+  }
+
+  const rulesSha = readNonEmptyString(obj, 'rules_sha256', 'prosecutor_report', issues)
+  if (rulesSha !== null && rulesSha !== expected.rulesSha256) {
+    issues.push({
+      statusCode: 409,
+      code: 'fingerprint_mismatch',
+      field: 'rules_sha256',
+      message: `rules_sha256 不一致（期望 ${expected.rulesSha256}，实际 ${rulesSha}）`,
+    })
+  }
+
+  const contextSha = readNonEmptyString(obj, 'context_sha256', 'prosecutor_report', issues)
+  if (contextSha !== null && contextSha !== expected.contextSha256) {
+    issues.push({
+      statusCode: 409,
+      code: 'fingerprint_mismatch',
+      field: 'context_sha256',
+      message: `context_sha256 不一致（期望 ${expected.contextSha256}，实际 ${contextSha}）`,
+    })
+  }
+
+  const decision = readNonEmptyString(obj, 'decision', 'prosecutor_report', issues)
+  if (decision !== null && !VALID_PROSECUTOR_DECISIONS.has(decision)) {
+    issues.push({
+      statusCode: 400,
+      code: 'schema_invalid',
+      field: 'decision',
+      message: `decision 无效 (${decision})，必须是 pass | changes_requested | needs_review`,
+    })
+  }
+
+  const summary = readNonEmptyString(obj, 'summary', 'prosecutor_report', issues)
+
+  let reviewedPaths: string[] = []
+  if (!Array.isArray(obj.reviewed_paths) || !obj.reviewed_paths.every((item) => typeof item === 'string')) {
+    issues.push({
+      statusCode: 400,
+      code: 'schema_invalid',
+      field: 'reviewed_paths',
+      message: 'reviewed_paths 必须是字符串数组',
+    })
+  } else {
+    reviewedPaths = [...new Set(obj.reviewed_paths.map(normalizePath).filter(Boolean))]
+    const reviewedSet = new Set(reviewedPaths)
+    // HARD GATE: 100% assigned path coverage (no lazy sampling allowed).
+    const missingPaths = expected.shard.assignedPaths.filter((p) => !reviewedSet.has(normalizePath(p)))
+    if (missingPaths.length > 0) {
+      issues.push({
+        statusCode: 409,
+        code: 'incomplete_coverage',
+        field: 'reviewed_paths',
+        message: `${expected.shard.lane}#${expected.shard.shardIndex} 漏审 ${missingPaths.length} 个文件: ${missingPaths.slice(0, 12).join(', ')}`,
+      })
+    }
+  }
+
+  const findings: Finding[] = []
+  if (!Array.isArray(obj.findings)) {
+    issues.push({
+      statusCode: 400,
+      code: 'schema_invalid',
+      field: 'findings',
+      message: 'findings 必须是数组',
+    })
+  } else {
+    const seenFindingIds = new Set<string>()
+    for (let idx = 0; idx < obj.findings.length; idx += 1) {
+      const entry = obj.findings[idx]
+      const label = `findings[${idx}]`
+      if (!entry || typeof entry !== 'object' || Array.isArray(entry)) {
+        issues.push({
+          statusCode: 400,
+          code: 'schema_invalid',
+          field: label,
+          message: `${label} 必须是 JSON 对象`,
+        })
+        continue
+      }
+      const f = entry as Record<string, unknown>
+      checkUnknownKeys(f, FINDING_KEYS, label, issues)
+      const id = readNonEmptyString(f, 'id', label, issues)
+      if (id !== null) {
+        if (seenFindingIds.has(id)) {
+          issues.push({
+            statusCode: 409,
+            code: 'schema_invalid',
+            field: `${label}.id`,
+            message: `findings id 重复 (${id})`,
+          })
+        }
+        seenFindingIds.add(id)
+      }
+      const pathStr = readNonEmptyString(f, 'path', label, issues)
+      const line = f.line
+      if (typeof line !== 'number' || !Number.isInteger(line) || line < 1) {
+        issues.push({
+          statusCode: 400,
+          code: 'schema_invalid',
+          field: `${label}.line`,
+          message: `${label}.line 必须是 >= 1 的整数`,
+        })
+      }
+      const priority = readPriority(f, 'priority', label, issues)
+      const category = readNonEmptyString(f, 'category', label, issues)
+      const title = readNonEmptyString(f, 'title', label, issues)
+      const trigger = readNonEmptyString(f, 'trigger', label, issues)
+      const impact = readNonEmptyString(f, 'impact', label, issues)
+      const evidence = readNonEmptyString(f, 'evidence', label, issues)
+      const requiredFix = readNonEmptyString(f, 'required_fix', label, issues)
+      const missingTest = f.missing_test
+      if (missingTest !== null && typeof missingTest !== 'string') {
+        issues.push({
+          statusCode: 400,
+          code: 'schema_invalid',
+          field: `${label}.missing_test`,
+          message: `${label}.missing_test 必须是 string 或 null`,
+        })
+      }
+      if (
+        id !== null && pathStr !== null && typeof line === 'number' && Number.isInteger(line) && line >= 1
+        && priority !== null && category !== null && title !== null && trigger !== null
+        && impact !== null && evidence !== null && requiredFix !== null
+        && (missingTest === null || typeof missingTest === 'string')
+      ) {
+        findings.push({
+          id,
+          path: normalizePath(pathStr),
+          line,
+          priority,
+          category,
+          title,
+          trigger,
+          impact,
+          evidence,
+          required_fix: requiredFix,
+          missing_test: missingTest,
+        })
+      }
+    }
+  }
+
+  const priorResolutions: PriorResolution[] = []
+  if (!Array.isArray(obj.prior_resolutions)) {
+    issues.push({
+      statusCode: 400,
+      code: 'schema_invalid',
+      field: 'prior_resolutions',
+      message: 'prior_resolutions 必须是数组',
+    })
+  } else {
+    for (let idx = 0; idx < obj.prior_resolutions.length; idx += 1) {
+      const entry = obj.prior_resolutions[idx]
+      const label = `prior_resolutions[${idx}]`
+      if (!entry || typeof entry !== 'object' || Array.isArray(entry)) {
+        issues.push({
+          statusCode: 400,
+          code: 'schema_invalid',
+          field: label,
+          message: `${label} 必须是 JSON 对象`,
+        })
+        continue
+      }
+      const r = entry as Record<string, unknown>
+      checkUnknownKeys(r, PRIOR_RESOLUTION_KEYS, label, issues)
+      const priorId = readNonEmptyString(r, 'prior_id', label, issues)
+      const status = readNonEmptyString(r, 'status', label, issues)
+      if (status !== null && !VALID_PRIOR_STATUS.has(status)) {
+        issues.push({
+          statusCode: 400,
+          code: 'schema_invalid',
+          field: `${label}.status`,
+          message: `${label}.status 无效 (${status})`,
+        })
+      }
+      const evidence = readNonEmptyString(r, 'evidence', label, issues)
+      if (priorId !== null && status !== null && VALID_PRIOR_STATUS.has(status) && evidence !== null) {
+        priorResolutions.push({
+          prior_id: priorId,
+          status: status as PriorResolution['status'],
+          evidence,
+        })
+      }
+    }
+
+    // HARD GATE: Cross-round debt enforcement.
+    const resolutionById = new Map(priorResolutions.map((r) => [r.prior_id, r]))
+    const missingPriors = expected.shard.priorFindings
+      .map((p) => p.id)
+      .filter((id) => !resolutionById.has(id))
+    if (missingPriors.length > 0) {
+      issues.push({
+        statusCode: 409,
+        code: 'missing_prior_resolutions',
+        field: 'prior_resolutions',
+        message: `未核验上一轮遗留项: ${missingPriors.join(', ')}`,
+      })
+    }
+
+    for (const prior of expected.shard.priorFindings) {
+      const resolution = resolutionById.get(prior.id)
+      if (!resolution) continue
+      if (resolution.status === 'reopened' || resolution.status === 'regression') {
+        const stillReported = findings.some((f) => f.id === prior.id || f.title.includes(prior.id) || f.evidence.includes(prior.id))
+        if (!stillReported) {
+          findings.push({
+            id: prior.id,
+            path: prior.path,
+            line: prior.line,
+            priority: resolution.status === 'regression' ? 0 : prior.priority,
+            category: 'prior-debt',
+            title: `[${resolution.status.toUpperCase()}] ${prior.title}`,
+            trigger: prior.trigger,
+            impact: prior.impact,
+            evidence: resolution.evidence,
+            required_fix: '上一轮阻断项尚未修复或引发回归，必须彻底修复并补充回归测试。',
+            missing_test: null,
+          })
+        }
+      }
+    }
+  }
+
+  if (decision === 'changes_requested' && findings.length === 0) {
+    issues.push({
+      statusCode: 422,
+      code: 'schema_invalid',
+      field: 'decision',
+      message: 'decision 为 changes_requested 时 findings 不能为空（若无缺陷请设为 pass）',
+    })
+  }
+
+  if (issues.length > 0) {
+    return { issues }
+  }
+
+  return {
+    issues: [],
+    report: {
+      schema_version: 1,
+      lane: lane!,
+      shard_index: expected.shard.shardIndex,
+      rules_sha256: rulesSha!,
+      context_sha256: contextSha!,
+      reviewed_paths: reviewedPaths,
+      decision: decision as ProsecutorReport['decision'],
+      summary: summary!,
+      findings,
+      prior_resolutions: priorResolutions,
+    },
+  }
 }
 
 export function validateProsecutorReport(
@@ -51,143 +452,192 @@ export function validateProsecutorReport(
     contextSha256: string
   },
 ): ProsecutorReport {
-  const obj = asRecord(raw, 'prosecutor_report')
+  const { report, issues } = collectProsecutorReportErrors(raw, expected)
+  if (!report || issues.length > 0) {
+    const first = issues[0]!
+    const restCount = issues.length - 1
+    const suffix = restCount > 0 ? `（另有 ${restCount} 项校验错误）` : ''
+    throw new Error(`${first.code}: ${first.message}${suffix}`)
+  }
+  return report
+}
+
+/**
+ * Collects ALL judge report errors in a single pass.
+ */
+export function collectJudgeReportErrors(
+  raw: unknown,
+  expected: {
+    rulesSha256: string
+    contextSha256: string
+    candidateIds: readonly string[]
+    enforceDismissCounterEvidence?: boolean
+  },
+): { report?: JudgeReport; issues: ValidationIssue[] } {
+  const issues: ValidationIssue[] = []
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+    issues.push({
+      statusCode: 400,
+      code: 'schema_invalid',
+      field: 'judge_report',
+      message: 'judge_report 必须是 JSON 对象',
+    })
+    return { issues }
+  }
+
+  const obj = raw as Record<string, unknown>
+  checkUnknownKeys(obj, JUDGE_ROOT_KEYS, '', issues)
+
   if (obj.schema_version !== 1) {
-    throw new Error('schema_invalid: schema_version 必须为 1')
-  }
-  const lane = reqString(obj, 'lane', 'prosecutor_report') as ReviewLane
-  if (lane !== expected.shard.lane) {
-    throw new Error(`schema_invalid: lane 不匹配，期望 ${expected.shard.lane}，实际 ${String(obj.lane)}`)
-  }
-  if (typeof obj.shard_index !== 'number' || !Number.isInteger(obj.shard_index) || obj.shard_index !== expected.shard.shardIndex) {
-    throw new Error(`schema_invalid: shard_index 不匹配，期望 ${expected.shard.shardIndex}`)
-  }
-  const rulesSha = reqString(obj, 'rules_sha256', 'prosecutor_report')
-  if (rulesSha !== expected.rulesSha256) {
-    throw new Error(`fingerprint_mismatch: rules_sha256 不一致（期望 ${expected.rulesSha256}，实际 ${rulesSha}）`)
-  }
-  const contextSha = reqString(obj, 'context_sha256', 'prosecutor_report')
-  if (contextSha !== expected.contextSha256) {
-    throw new Error(`fingerprint_mismatch: context_sha256 不一致（期望 ${expected.contextSha256}，实际 ${contextSha}）`)
-  }
-  const decision = reqString(obj, 'decision', 'prosecutor_report')
-  if (!VALID_PROSECUTOR_DECISIONS.has(decision)) {
-    throw new Error(`schema_invalid: decision 无效 (${decision})`)
-  }
-  const summary = reqString(obj, 'summary', 'prosecutor_report')
-
-  if (!Array.isArray(obj.reviewed_paths) || !obj.reviewed_paths.every((item) => typeof item === 'string')) {
-    throw new Error('schema_invalid: reviewed_paths 必须是字符串数组')
-  }
-  const reviewedPaths = [...new Set(obj.reviewed_paths.map(normalizePath).filter(Boolean))]
-  const reviewedSet = new Set(reviewedPaths)
-
-  // HARD GATE: 100% assigned path coverage (no lazy sampling allowed).
-  const missingPaths = expected.shard.assignedPaths.filter((p) => !reviewedSet.has(normalizePath(p)))
-  if (missingPaths.length > 0) {
-    throw new Error(`incomplete_coverage: ${lane}#${expected.shard.shardIndex} 漏审 ${missingPaths.length} 个文件: ${missingPaths.slice(0, 8).join(', ')}`)
+    issues.push({
+      statusCode: 400,
+      code: 'schema_invalid',
+      field: 'schema_version',
+      message: 'judge schema_version 必须为 1',
+    })
   }
 
-  if (!Array.isArray(obj.findings)) {
-    throw new Error('schema_invalid: findings 必须是数组')
-  }
-  const seenFindingIds = new Set<string>()
-  const findings: Finding[] = obj.findings.map((entry, idx) => {
-    const label = `findings[${idx}]`
-    const f = asRecord(entry, label)
-    const id = reqString(f, 'id', label)
-    if (seenFindingIds.has(id)) {
-      throw new Error(`schema_invalid: findings id 重复 (${id})`)
-    }
-    seenFindingIds.add(id)
-    const line = f.line
-    if (typeof line !== 'number' || !Number.isInteger(line) || line < 1) {
-      throw new Error(`schema_invalid: ${label}.line 必须是 >= 1 的整数`)
-    }
-    const missingTest = f.missing_test
-    if (missingTest !== null && typeof missingTest !== 'string') {
-      throw new Error(`schema_invalid: ${label}.missing_test 必须是 string 或 null`)
-    }
-    return {
-      id,
-      path: normalizePath(reqString(f, 'path', label)),
-      line,
-      priority: reqPriority(f, 'priority', label),
-      category: reqString(f, 'category', label),
-      title: reqString(f, 'title', label),
-      trigger: reqString(f, 'trigger', label),
-      impact: reqString(f, 'impact', label),
-      evidence: reqString(f, 'evidence', label),
-      required_fix: reqString(f, 'required_fix', label),
-      missing_test: missingTest,
-    }
-  })
-
-  if (!Array.isArray(obj.prior_resolutions)) {
-    throw new Error('schema_invalid: prior_resolutions 必须是数组')
-  }
-  const priorResolutions: PriorResolution[] = obj.prior_resolutions.map((entry, idx) => {
-    const label = `prior_resolutions[${idx}]`
-    const r = asRecord(entry, label)
-    const status = reqString(r, 'status', label)
-    if (!VALID_PRIOR_STATUS.has(status)) {
-      throw new Error(`schema_invalid: ${label}.status 无效 (${status})`)
-    }
-    return {
-      prior_id: reqString(r, 'prior_id', label),
-      status: status as PriorResolution['status'],
-      evidence: reqString(r, 'evidence', label),
-    }
-  })
-
-  // HARD GATE: Cross-round debt enforcement. Every assigned prior finding must be resolved/reopened explicitly.
-  const resolutionById = new Map(priorResolutions.map((r) => [r.prior_id, r]))
-  const missingPriors = expected.shard.priorFindings
-    .map((p) => p.id)
-    .filter((id) => !resolutionById.has(id))
-  if (missingPriors.length > 0) {
-    throw new Error(`missing_prior_resolutions: 未核验上一轮遗留项: ${missingPriors.join(', ')}`)
+  const rulesSha = readNonEmptyString(obj, 'rules_sha256', 'judge_report', issues)
+  if (rulesSha !== null && rulesSha !== expected.rulesSha256) {
+    issues.push({
+      statusCode: 409,
+      code: 'fingerprint_mismatch',
+      field: 'rules_sha256',
+      message: `judge rules_sha256 不一致（期望 ${expected.rulesSha256}，实际 ${rulesSha}）`,
+    })
   }
 
-  // If a prior finding is marked reopened or regression, ensure it is still represented in findings.
-  for (const prior of expected.shard.priorFindings) {
-    const resolution = resolutionById.get(prior.id)
-    if (!resolution) continue
-    if (resolution.status === 'reopened' || resolution.status === 'regression') {
-      const stillReported = findings.some((f) => f.id === prior.id || f.title.includes(prior.id) || f.evidence.includes(prior.id))
-      if (!stillReported) {
-        findings.push({
-          id: prior.id,
-          path: prior.path,
-          line: prior.line,
-          priority: resolution.status === 'regression' ? 0 : prior.priority,
-          category: 'prior-debt',
-          title: `[${resolution.status.toUpperCase()}] ${prior.title}`,
-          trigger: prior.trigger,
-          impact: prior.impact,
-          evidence: resolution.evidence,
-          required_fix: '上一轮阻断项尚未修复或引发回归，必须彻底修复并补充回归测试。',
-          missing_test: null,
+  const contextSha = readNonEmptyString(obj, 'context_sha256', 'judge_report', issues)
+  if (contextSha !== null && contextSha !== expected.contextSha256) {
+    issues.push({
+      statusCode: 409,
+      code: 'fingerprint_mismatch',
+      field: 'context_sha256',
+      message: `judge context_sha256 不一致（期望 ${expected.contextSha256}，实际 ${contextSha}）`,
+    })
+  }
+
+  const summary = readNonEmptyString(obj, 'summary', 'judge_report', issues)
+
+  const adjudications: JudgeAdjudication[] = []
+  if (!Array.isArray(obj.adjudications)) {
+    issues.push({
+      statusCode: 400,
+      code: 'schema_invalid',
+      field: 'adjudications',
+      message: 'adjudications 必须是数组',
+    })
+  } else {
+    const seen = new Set<string>()
+    for (let idx = 0; idx < obj.adjudications.length; idx += 1) {
+      const entry = obj.adjudications[idx]
+      const label = `adjudications[${idx}]`
+      if (!entry || typeof entry !== 'object' || Array.isArray(entry)) {
+        issues.push({
+          statusCode: 400,
+          code: 'schema_invalid',
+          field: label,
+          message: `${label} 必须是 JSON 对象`,
+        })
+        continue
+      }
+      const a = entry as Record<string, unknown>
+      checkUnknownKeys(a, ADJUDICATION_KEYS, label, issues)
+      const findingId = readNonEmptyString(a, 'finding_id', label, issues)
+      if (findingId !== null) {
+        if (seen.has(findingId)) {
+          issues.push({
+            statusCode: 409,
+            code: 'schema_invalid',
+            field: `${label}.finding_id`,
+            message: `adjudications 重复裁决 ${findingId}`,
+          })
+        }
+        seen.add(findingId)
+      }
+      const verdict = readNonEmptyString(a, 'verdict', label, issues)
+      if (verdict !== null && !VALID_JUDGE_VERDICTS.has(verdict)) {
+        issues.push({
+          statusCode: 400,
+          code: 'schema_invalid',
+          field: `${label}.verdict`,
+          message: `${label}.verdict 无效 (${verdict})，必须是 block | dismiss | insufficient`,
+        })
+      }
+      const confidence = a.confidence
+      if (typeof confidence !== 'number' || !Number.isFinite(confidence) || confidence < 0 || confidence > 1) {
+        issues.push({
+          statusCode: 400,
+          code: 'schema_invalid',
+          field: `${label}.confidence`,
+          message: `${label}.confidence 必须是 0..1 的数字`,
+        })
+      }
+      const finalPriority = readPriority(a, 'final_priority', label, issues)
+      const reason = readNonEmptyString(a, 'reason', label, issues)
+      const counter = a.counter_evidence
+      if (counter !== null && typeof counter !== 'string') {
+        issues.push({
+          statusCode: 400,
+          code: 'schema_invalid',
+          field: `${label}.counter_evidence`,
+          message: `${label}.counter_evidence 必须是 string 或 null`,
+        })
+      } else if (
+        expected.enforceDismissCounterEvidence
+        && verdict === 'dismiss'
+        && finalPriority !== null
+        && finalPriority <= 1
+        && (!counter || counter.trim().length < 8)
+      ) {
+        issues.push({
+          statusCode: 422,
+          code: 'dismiss_missing_counter_evidence',
+          field: `${label}.counter_evidence`,
+          message: `${label} 试图驳回 P${finalPriority} 但 counter_evidence 为空或不足 8 字符，请提供具体源码文件与行号反证`,
+        })
+      }
+      if (
+        findingId !== null && verdict !== null && VALID_JUDGE_VERDICTS.has(verdict)
+        && typeof confidence === 'number' && Number.isFinite(confidence) && confidence >= 0 && confidence <= 1
+        && finalPriority !== null && reason !== null
+        && (counter === null || typeof counter === 'string')
+      ) {
+        adjudications.push({
+          finding_id: findingId,
+          verdict: verdict as JudgeAdjudication['verdict'],
+          confidence,
+          final_priority: finalPriority,
+          reason,
+          counter_evidence: counter,
         })
       }
     }
+
+    const missingIds = expected.candidateIds.filter((id) => !seen.has(id))
+    if (missingIds.length > 0) {
+      issues.push({
+        statusCode: 409,
+        code: 'incomplete_adjudication',
+        field: 'adjudications',
+        message: `法官漏判候选 finding: ${missingIds.join(', ')}`,
+      })
+    }
   }
 
-  if (decision === 'changes_requested' && findings.length === 0) {
-    throw new Error('schema_invalid: decision 为 changes_requested 时 findings 不能为空')
+  if (issues.length > 0) {
+    return { issues }
   }
 
   return {
-    schema_version: 1,
-    lane,
-    shard_index: expected.shard.shardIndex,
-    rules_sha256: rulesSha,
-    context_sha256: contextSha,
-    reviewed_paths: reviewedPaths,
-    decision: decision as ProsecutorReport['decision'],
-    summary,
-    findings,
-    prior_resolutions: priorResolutions,
+    issues: [],
+    report: {
+      schema_version: 1,
+      rules_sha256: rulesSha!,
+      context_sha256: contextSha!,
+      summary: summary!,
+      adjudications,
+    },
   }
 }
 
@@ -199,66 +649,14 @@ export function validateJudgeReport(
     candidateIds: readonly string[]
   },
 ): JudgeReport {
-  const obj = asRecord(raw, 'judge_report')
-  if (obj.schema_version !== 1) {
-    throw new Error('schema_invalid: judge schema_version 必须为 1')
+  const { report, issues } = collectJudgeReportErrors(raw, expected)
+  if (!report || issues.length > 0) {
+    const first = issues[0]!
+    const restCount = issues.length - 1
+    const suffix = restCount > 0 ? `（另有 ${restCount} 项校验错误）` : ''
+    throw new Error(`${first.code}: ${first.message}${suffix}`)
   }
-  const rulesSha = reqString(obj, 'rules_sha256', 'judge_report')
-  if (rulesSha !== expected.rulesSha256) {
-    throw new Error(`fingerprint_mismatch: judge rules_sha256 不一致`)
-  }
-  const contextSha = reqString(obj, 'context_sha256', 'judge_report')
-  if (contextSha !== expected.contextSha256) {
-    throw new Error(`fingerprint_mismatch: judge context_sha256 不一致`)
-  }
-  const summary = reqString(obj, 'summary', 'judge_report')
-  if (!Array.isArray(obj.adjudications)) {
-    throw new Error('schema_invalid: adjudications 必须是数组')
-  }
-
-  const seen = new Set<string>()
-  const adjudications: JudgeAdjudication[] = obj.adjudications.map((entry, idx) => {
-    const label = `adjudications[${idx}]`
-    const a = asRecord(entry, label)
-    const findingId = reqString(a, 'finding_id', label)
-    if (seen.has(findingId)) {
-      throw new Error(`schema_invalid: adjudications 重复裁决 ${findingId}`)
-    }
-    seen.add(findingId)
-    const verdict = reqString(a, 'verdict', label)
-    if (!VALID_JUDGE_VERDICTS.has(verdict)) {
-      throw new Error(`schema_invalid: ${label}.verdict 无效 (${verdict})`)
-    }
-    const confidence = a.confidence
-    if (typeof confidence !== 'number' || !Number.isFinite(confidence) || confidence < 0 || confidence > 1) {
-      throw new Error(`schema_invalid: ${label}.confidence 必须是 0..1 的数字`)
-    }
-    const counter = a.counter_evidence
-    if (counter !== null && typeof counter !== 'string') {
-      throw new Error(`schema_invalid: ${label}.counter_evidence 必须是 string 或 null`)
-    }
-    return {
-      finding_id: findingId,
-      verdict: verdict as JudgeAdjudication['verdict'],
-      confidence,
-      final_priority: reqPriority(a, 'final_priority', label),
-      reason: reqString(a, 'reason', label),
-      counter_evidence: counter,
-    }
-  })
-
-  const missingIds = expected.candidateIds.filter((id) => !seen.has(id))
-  if (missingIds.length > 0) {
-    throw new Error(`incomplete_adjudication: 法官漏判候选 finding: ${missingIds.join(', ')}`)
-  }
-
-  return {
-    schema_version: 1,
-    rules_sha256: rulesSha,
-    context_sha256: contextSha,
-    summary,
-    adjudications,
-  }
+  return report
 }
 
 /**

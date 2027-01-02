@@ -134,6 +134,27 @@ export async function updateFeishuCardByToken(params: {
   }
 }
 
+export async function patchFeishuMessageCard(params: {
+  messageId: string
+  card: Record<string, unknown>
+  larkBinary?: string
+  larkProfile?: string
+}): Promise<void> {
+  const bin = params.larkBinary ?? 'lark-cli'
+  const args = [
+    ...larkBaseArgs(params.larkProfile),
+    'im', 'messages', 'patch',
+    '--as', 'bot',
+    '--message-id', params.messageId,
+    '--data', JSON.stringify({ content: JSON.stringify(params.card) }),
+  ]
+  const { stdout, stderr } = await execFileAsync(bin, args, { maxBuffer: 5 * 1024 * 1024, timeout: 30_000 })
+  const parsed = JSON.parse(stdout) as { ok?: boolean; error?: { message?: string } }
+  if (parsed.ok === false) {
+    throw new Error(`lark-cli 原地更新卡片失败: ${parsed.error?.message ?? stderr}`)
+  }
+}
+
 export async function sendApprovalCardForPr(params: {
   repo: string
   prNumber: number

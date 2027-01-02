@@ -1,9 +1,15 @@
 import { spawn } from 'node:child_process'
-import { mkdir, writeFile } from 'node:fs/promises'
+import { copyFile, mkdir, writeFile } from 'node:fs/promises'
 import { dirname, join, resolve } from 'node:path'
 
 import { redactSecrets } from './codex.ts'
 import type { TokenUsage } from './cost.ts'
+import { DEVIL_CI_MCP_SERVER_NAME, isAgySubmitMcpConfigured } from './mcp-submit.ts'
+import {
+  formatSubmissionFailureDiagnostics,
+  readAcceptedSubmission,
+  type SubmitTicket,
+} from './submit-report.ts'
 
 export type AgyExecOptions = {
   agyBinary: string
@@ -16,6 +22,8 @@ export type AgyExecOptions = {
   reasoningEffort?: string
   timeoutMs: number
   label: string
+  submitTicket?: SubmitTicket
+  disableInternalRetry?: boolean
   extraEnv?: Record<string, string>
 }
 
@@ -54,6 +62,7 @@ function parseAgyEnvelope(stdout: string): {
   response?: string
   structured_output?: unknown
   error?: string
+  denied_actions?: Array<{ action?: string; display_name?: string; tool?: string; command?: string }>
   usage?: {
     input_tokens?: number
     output_tokens?: number
@@ -65,7 +74,6 @@ function parseAgyEnvelope(stdout: string): {
   try {
     return JSON.parse(trimmed) as ReturnType<typeof parseAgyEnvelope>
   } catch {
-    // Some CLI invocations print progress lines before the final JSON line.
     const lines = trimmed.split(/\r?\n/).map((l) => l.trim()).filter(Boolean)
     for (let i = lines.length - 1; i >= 0; i -= 1) {
       const line = lines[i]!
@@ -80,6 +88,19 @@ function parseAgyEnvelope(stdout: string): {
   }
 }
 
+function extractAgyUsage(envelope: ReturnType<typeof parseAgyEnvelope> | null, model?: string): TokenUsage {
+  const rawUsage = envelope?.usage ?? {}
+  return {
+    model: model?.trim() ? `agy:${model.trim()}` : 'agy:default',
+    input_tokens: typeof rawUsage.input_tokens === 'number' ? rawUsage.input_tokens : 0,
+    cached_input_tokens: typeof rawUsage.cache_read_tokens === 'number' ? rawUsage.cache_read_tokens : 0,
+    output_tokens: (typeof rawUsage.output_tokens === 'number' ? rawUsage.output_tokens : 0)
+      + (typeof rawUsage.thinking_tokens === 'number' ? rawUsage.thinking_tokens : 0),
+    estimated_cost_usd: 0,
+    pricing_note: 'Antigravity 本机套餐额度（$0 API 费）',
+  }
+}
+
 export async function runAgyReadOnly(options: AgyExecOptions): Promise<AgyExecResult> {
   const started = Date.now()
   const workDir = resolve(options.workDir)
@@ -88,34 +109,46 @@ export async function runAgyReadOnly(options: AgyExecOptions): Promise<AgyExecRe
     mkdir(dirname(resolve(options.outputJsonPath)), { recursive: true, mode: 0o700 }),
   ])
 
+  const mcpDisabled = process.env.DEVIL_CI_DISABLE_MCP_SUBMIT === '1'
+  const useMcpSubmit = Boolean(
+    !mcpDisabled
+    && options.submitTicket
+    && await isAgySubmitMcpConfigured(),
+  )
+
+  const allowList: string[] = [
+    'command(git diff:*)',
+    'command(git show:*)',
+    'command(git status:*)',
+    'command(git log:*)',
+    'command(git ls-files:*)',
+    'command(git grep:*)',
+    'command(git rev-parse:*)',
+    'command(ls:*)',
+    'command(rg:*)',
+    'command(grep:*)',
+    'command(cat:*)',
+    'command(head:*)',
+    'command(tail:*)',
+    'command(find:*)',
+    'command(wc:*)',
+    'command(sed:*)',
+    'command(nl:*)',
+  ]
+  if (useMcpSubmit) {
+    allowList.push(`mcp(${DEVIL_CI_MCP_SERVER_NAME}/submit_report)`)
+  }
+
   const readOnlySettings = JSON.stringify({
     permissions: {
-      allow: [
-        'command(git diff:*)',
-        'command(git show:*)',
-        'command(git status:*)',
-        'command(git log:*)',
-        'command(git ls-files:*)',
-        'command(git grep:*)',
-        'command(git rev-parse:*)',
-        'command(ls:*)',
-        'command(rg:*)',
-        'command(grep:*)',
-        'command(cat:*)',
-        'command(head:*)',
-        'command(tail:*)',
-        'command(find:*)',
-        'command(wc:*)',
-        'command(sed:*)',
-        'command(nl:*)',
-      ],
+      allow: allowList,
     },
   })
 
   const timeoutSec = Math.max(30, Math.ceil(options.timeoutMs / 1000))
   const baseArgs: string[] = [
     '--output-format', 'json',
-    '--json-schema', resolve(options.schemaPath),
+    ...(!useMcpSubmit ? ['--json-schema', resolve(options.schemaPath)] : []),
     '--disable-slash-commands',
     '--sandbox',
     '--settings', readOnlySettings,
@@ -141,8 +174,16 @@ export async function runAgyReadOnly(options: AgyExecOptions): Promise<AgyExecRe
     DEVIL_CI_LABEL: options.label,
   }
 
-  const maxAttempts = 2
+  const maxAttempts = (useMcpSubmit || options.disableInternalRetry) ? 1 : 2
   let lastError: Error | null = null
+
+  const preserveFailureLogs = async () => {
+    const evidenceDir = dirname(resolve(options.outputJsonPath))
+    await Promise.all([
+      copyFile(stdoutPath, join(evidenceDir, `${options.label}.failed.stdout.log`)).catch(() => {}),
+      copyFile(stderrPath, join(evidenceDir, `${options.label}.failed.stderr.log`)).catch(() => {}),
+    ])
+  }
 
   for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
     let { code, stdout, stderr, timedOut } = await spawnWithTimeout(
@@ -178,49 +219,124 @@ export async function runAgyReadOnly(options: AgyExecOptions): Promise<AgyExecRe
 
     const durationMs = Date.now() - started
 
+    // In MCP submit mode, if submit_report already validated and atomically wrote outputJsonPath,
+    // accept it immediately even if the trailing stdout envelope is brief or empty.
+    if (options.submitTicket) {
+      const submitted = await readAcceptedSubmission(options.submitTicket.output_json_path)
+      if (submitted) {
+        let envelope: ReturnType<typeof parseAgyEnvelope> | null = null
+        try {
+          envelope = parseAgyEnvelope(stdout)
+        } catch {
+          envelope = null
+        }
+        return {
+          rawJson: submitted,
+          stdoutPath,
+          stderrPath,
+          durationMs,
+          usage: extractAgyUsage(envelope, options.model),
+        }
+      }
+    }
+
     if (timedOut) {
+      await preserveFailureLogs()
+      if (options.submitTicket) {
+        const diag = await formatSubmissionFailureDiagnostics(
+          options.submitTicket.error_json_path,
+          options.label,
+          `agy_timeout: ${options.label} 超时 (${timeoutSec}s)`,
+        )
+        throw new Error(diag)
+      }
       throw new Error(`agy_timeout: ${options.label} 超时 (${timeoutSec}s)`)
     }
     if (code !== 0) {
+      await preserveFailureLogs()
       const detail = redactSecrets(stderr || stdout, secrets).trim().slice(-600)
-      throw new Error(`agy_failed: ${options.label} 退出码 ${code}${detail ? ` | ${detail}` : ''}`)
+      const fallback = `agy_failed: ${options.label} 退出码 ${code}${detail ? ` | ${detail}` : ''}`
+      if (options.submitTicket) {
+        throw new Error(await formatSubmissionFailureDiagnostics(options.submitTicket.error_json_path, options.label, fallback))
+      }
+      throw new Error(fallback)
     }
 
     let envelope: ReturnType<typeof parseAgyEnvelope>
     try {
       envelope = parseAgyEnvelope(stdout)
     } catch (err: unknown) {
+      if (options.submitTicket) {
+        await preserveFailureLogs()
+        const fallback = err instanceof Error ? err.message : String(err)
+        throw new Error(await formatSubmissionFailureDiagnostics(options.submitTicket.error_json_path, options.label, fallback))
+      }
       lastError = err instanceof Error ? err : new Error(String(err))
       if (attempt < maxAttempts) {
         await new Promise((r) => setTimeout(r, 1500))
         continue
       }
+      await preserveFailureLogs()
       throw lastError
     }
 
     if (envelope.status && envelope.status !== 'SUCCESS') {
+      await preserveFailureLogs()
       const detail = redactSecrets(String(envelope.error ?? envelope.response ?? ''), secrets).slice(-500)
-      throw new Error(`agy_status_${envelope.status}: ${options.label}${detail ? ` | ${detail}` : ''}`)
+      const fallback = `agy_status_${envelope.status}: ${options.label}${detail ? ` | ${detail}` : ''}`
+      if (options.submitTicket) {
+        throw new Error(await formatSubmissionFailureDiagnostics(options.submitTicket.error_json_path, options.label, fallback))
+      }
+      throw new Error(fallback)
     }
+
+    // If submit_report was invoked and failed (e.g. exhausted 5/5 attempts or ended with 400/409/422), report exact diagnostics.
+    if (options.submitTicket) {
+      const diag = await formatSubmissionFailureDiagnostics(options.submitTicket.error_json_path, options.label, '')
+      if (diag) {
+        await preserveFailureLogs()
+        throw new Error(diag)
+      }
+    }
+
+    const deniedList = Array.isArray(envelope.denied_actions) ? envelope.denied_actions : []
+    const deniedSummary = deniedList.length > 0
+      ? `denied_actions=${JSON.stringify(deniedList.slice(0, 5))}`
+      : ''
+    const stderrHint = redactSecrets(stderr, secrets).trim().slice(-320)
+    const extraDiag = [deniedSummary, stderrHint ? `stderr=${stderrHint}` : ''].filter(Boolean).join(' | ')
 
     let parsed: unknown = envelope.structured_output
     if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
       if (typeof envelope.response !== 'string' || !envelope.response.trim()) {
-        lastError = new Error(`agy_missing_output: ${options.label} 未返回 structured_output 或 JSON response`)
+        const prefix = deniedList.length > 0
+          ? 'agy_denied_actions'
+          : useMcpSubmit
+            ? 'agy_missing_submission'
+            : 'agy_missing_output'
+        lastError = new Error(
+          `${prefix}: ${options.label} 未调用 submit_report 提交报告，且未返回有效 JSON response${extraDiag ? ` (${extraDiag})` : ''}`,
+        )
         if (attempt < maxAttempts) {
           await new Promise((r) => setTimeout(r, 1500))
           continue
         }
+        await preserveFailureLogs()
         throw lastError
       }
       try {
         parsed = parseJsonObject(envelope.response)
       } catch (err: unknown) {
-        lastError = new Error(`agy_invalid_json: ${options.label} 输出不是合法 JSON (${err instanceof Error ? err.message : String(err)})`)
+        lastError = new Error(
+          useMcpSubmit
+            ? `agy_missing_submission: ${options.label} 未调用 submit_report 且文本回复非合法 JSON (${err instanceof Error ? err.message : String(err)})${extraDiag ? ` | ${extraDiag}` : ''}`
+            : `agy_invalid_json: ${options.label} 输出不是合法 JSON (${err instanceof Error ? err.message : String(err)})`,
+        )
         if (attempt < maxAttempts) {
           await new Promise((r) => setTimeout(r, 1500))
           continue
         }
+        await preserveFailureLogs()
         throw lastError
       }
     }
@@ -231,6 +347,7 @@ export async function runAgyReadOnly(options: AgyExecOptions): Promise<AgyExecRe
         await new Promise((r) => setTimeout(r, 1500))
         continue
       }
+      await preserveFailureLogs()
       throw lastError
     }
 
@@ -239,18 +356,13 @@ export async function runAgyReadOnly(options: AgyExecOptions): Promise<AgyExecRe
       mode: 0o600,
     })
 
-    const rawUsage = envelope.usage ?? {}
-    const usage: TokenUsage = {
-      model: options.model?.trim() ? `agy:${options.model.trim()}` : 'agy:default',
-      input_tokens: typeof rawUsage.input_tokens === 'number' ? rawUsage.input_tokens : 0,
-      cached_input_tokens: typeof rawUsage.cache_read_tokens === 'number' ? rawUsage.cache_read_tokens : 0,
-      output_tokens: (typeof rawUsage.output_tokens === 'number' ? rawUsage.output_tokens : 0)
-        + (typeof rawUsage.thinking_tokens === 'number' ? rawUsage.thinking_tokens : 0),
-      estimated_cost_usd: 0,
-      pricing_note: 'Antigravity 本机套餐额度（$0 API 费）',
+    return {
+      rawJson: parsed,
+      stdoutPath,
+      stderrPath,
+      durationMs,
+      usage: extractAgyUsage(envelope, options.model),
     }
-
-    return { rawJson: parsed, stdoutPath, stderrPath, durationMs, usage }
   }
 
   throw lastError ?? new Error(`agy_missing_output: ${options.label} 重试后仍未返回有效 JSON`)

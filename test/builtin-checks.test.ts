@@ -339,7 +339,7 @@ stages:
   }
 })
 
-test('Stage 5 code-aesthetics emits non-blocking P3 warning for >500-line source files without blocking PR', async () => {
+test('Stage 5 code-aesthetics emits non-blocking P3 warning for >1000-line source files without blocking PR', async () => {
   const root = await mkdtemp(join(tmpdir(), 'devil-ci-aesthetics-'))
   try {
     const repo = join(root, 'repo')
@@ -367,7 +367,9 @@ stages:
     const baseSha = git(repo, ['rev-parse', 'HEAD'])
 
     git(repo, ['checkout', '-b', 'feat/huge'])
-    const bigSource = Array.from({ length: 560 }, (_, i) => `export const line_${i} = ${i}`).join('\n') + '\n'
+    const okSource = Array.from({ length: 650 }, (_, i) => `export const ok_${i} = ${i}`).join('\n') + '\n'
+    const bigSource = Array.from({ length: 1060 }, (_, i) => `export const line_${i} = ${i}`).join('\n') + '\n'
+    await writeFile(join(repo, 'src', 'medium.ts'), okSource, 'utf8')
     await writeFile(join(repo, 'src', 'huge.ts'), bigSource, 'utf8')
     git(repo, ['add', '.'])
     git(repo, ['commit', '-m', 'feat: add big file'])
@@ -388,7 +390,7 @@ const out = {
   shard_index: 0,
   rules_sha256: rulesSha,
   context_sha256: ctxSha,
-  reviewed_paths: ['src/huge.ts'],
+  reviewed_paths: ['src/medium.ts', 'src/huge.ts'],
   decision: 'pass',
   summary: 'Clean craftsmanship',
   findings: [],
@@ -414,9 +416,10 @@ process.stdout.write(JSON.stringify({ status: 'SUCCESS', structured_output: out,
     assert.equal(verdict.conclusion, 'pass')
     assert.equal(verdict.blocking_findings.length, 0)
     assert.equal(verdict.advisory_findings.length, 1)
+    assert.equal(verdict.advisory_findings[0]?.finding.path, 'src/huge.ts')
     assert.equal(verdict.advisory_findings[0]?.finding.priority, 3)
     assert.equal(verdict.advisory_findings[0]?.finding.category, 'large-source-file')
-    assert.match(verdict.advisory_findings[0]!.finding.title, /561 行|560 行/)
+    assert.match(verdict.advisory_findings[0]!.finding.title, /1061 行|1060 行/)
   } finally {
     await rm(root, { recursive: true, force: true })
   }

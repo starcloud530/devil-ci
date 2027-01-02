@@ -76,6 +76,7 @@ export type RunPrReviewOptions = {
   timeoutMs?: number
   stateDir?: string
   onProgress?: (message: string) => void
+  onStageEvent?: (event: DevilStageEvent) => void | Promise<void>
   onStarted?: (info: {
     pr: PrMetadata
     resolution: ChannelResolution
@@ -259,7 +260,7 @@ export async function fetchPrMetadata(
   }
 }
 
-async function ensureBareRepoCache(
+export async function ensureBareRepoCache(
   repo: string,
   baseSha: string,
   headSha: string,
@@ -391,6 +392,11 @@ export async function publishCommitStatus(params: {
   )
 }
 
+export function parseCheckNameList(raw?: string): string[] {
+  if (!raw?.trim()) return []
+  return raw.split(',').map((s) => s.trim()).filter(Boolean)
+}
+
 /**
  * Determines whether a PR head commit is genuinely awaiting Feishu bridge approval/dispatch.
  * Returns false if a self-hosted `Devil CI` job or any `devil-ci / *` Check Run is already active/completed,
@@ -406,11 +412,12 @@ export function isPendingApprovalCommit(params: {
   const desc = (match.description ?? '').trim()
   if (/^(Running |Waiting for |Judge adjudicating )/i.test(desc)) return false
 
+  const activeSelfHostedNames = new Set(['Devil CI', 'Prepare Workspace', 'Recheck'])
   // If self-hosted Devil CI or any devil-ci Check Run is already queued/in_progress/completed on this SHA, do NOT re-trigger.
   const hasActiveDevilCheckRun = params.checkRuns.some((cr) => {
     const name = cr.name ?? ''
     if (name.startsWith('devil-ci /') && cr.conclusion !== 'skipped') return true
-    if (name === 'Devil CI' && (cr.app?.slug === undefined || cr.app.slug === 'github-actions') && cr.conclusion !== 'skipped') {
+    if ((activeSelfHostedNames.has(name) || name.startsWith('Devil CI /')) && (cr.app?.slug === undefined || cr.app.slug === 'github-actions') && cr.conclusion !== 'skipped') {
       return true
     }
     return false
@@ -737,7 +744,7 @@ export async function mergePrDeterministic(params: {
   }
 }
 
-async function fetchBaseChecksForCommit(params: {
+export async function fetchBaseChecksForCommit(params: {
   repo: string
   headSha: string
   stateDir: string
@@ -773,12 +780,24 @@ async function fetchBaseChecksForCommit(params: {
         }>
       }
 
-    const skipNames = new Set(['devil', 'Devil Approval Gate', 'check'])
-    if (params.ignoreSelfCheck) skipNames.add(params.ignoreSelfCheck)
+    const skipNames = new Set([
+      'devil',
+      'Devil Approval Gate',
+      'check',
+      'Entry',
+      'Prepare Workspace',
+      'Recheck',
+      'Auto Merge',
+      'Report',
+      'Devil CI',
+    ])
+    for (const extra of parseCheckNameList(params.ignoreSelfCheck)) {
+      skipNames.add(extra)
+    }
 
     const byName = new Map<string, BaseCheckCardItem>()
     for (const cr of raw.check_runs ?? []) {
-      if (!cr.name || cr.name.startsWith('devil-ci /') || skipNames.has(cr.name)) continue
+      if (!cr.name || cr.name.startsWith('devil-ci /') || cr.name.startsWith('Devil CI /') || skipNames.has(cr.name)) continue
       const startedMs = cr.started_at ? Date.parse(cr.started_at) : NaN
       const completedMs = cr.completed_at ? Date.parse(cr.completed_at) : NaN
       const durationMs = Number.isFinite(startedMs) && Number.isFinite(completedMs) && completedMs >= startedMs
@@ -930,6 +949,9 @@ export async function runPrReview(options: RunPrReviewOptions): Promise<RunPrRev
 
   let activeJudgeContext = gateContext
   const onStageEvent = async (ev: DevilStageEvent): Promise<void> => {
+    if (options.onStageEvent) {
+      await Promise.resolve(options.onStageEvent(ev)).catch(() => {})
+    }
     if (!publishGranular) return
     if (ev.type === 'plan_done') {
       activeJudgeContext = stepStatusContext(ev.judgeName)
@@ -1160,7 +1182,7 @@ export async function runPrReview(options: RunPrReviewOptions): Promise<RunPrRev
         method: mergePolicy.method,
         deleteBranch: mergePolicy.deleteBranch,
         requireGitHubApp: options.requireGitHubApp,
-        ignoreInProgressCheckNames: ignoreSelfCheckName ? [ignoreSelfCheckName] : undefined,
+        ignoreInProgressCheckNames: parseCheckNameList(ignoreSelfCheckName),
         stateDir,
       })
       if (mergeResult.merged) mergedAt = new Date().toISOString()

@@ -5,11 +5,32 @@ import { resolve } from 'node:path'
 import { listBuiltinChecks } from './builtin-checks.ts'
 import { formatUsd } from './cost.ts'
 import { planDevilReview, runDevilReview, runJudgeFromLanes, runSingleLane } from './engine.ts'
-import { installMacLaunchAgent, runFeishuBridge, sendApprovalCardForPr, sendFeishuCard } from './feishu-bridge.ts'
-import { buildApprovalCard, buildErrorCard, buildResultCard, buildRunningCard } from './feishu-cards.ts'
+import {
+  installMacLaunchAgent,
+  patchFeishuMessageCard,
+  runFeishuBridge,
+  sendApprovalCardForPr,
+  sendFeishuCard,
+} from './feishu-bridge.ts'
+import {
+  buildApprovalCard,
+  buildErrorCard,
+  buildResultCard,
+  buildRunningCard,
+  type RunningStageProgress,
+} from './feishu-cards.ts'
+import { installSubmitMcpForAgy, runSubmitMcpServer } from './mcp-submit.ts'
 import { fetchBaseLockedMergePolicy, fetchPrMetadata, getGitHubAppClient, runPrReview } from './pr.ts'
 import { formatChannelShortLabel, inspectLocalQuota, type ReviewChannelId } from './quota.ts'
 import { extractPriorFindingsFromComment } from './render.ts'
+import {
+  runPrJudgeSession,
+  runPrMergeSession,
+  runPrPlanSession,
+  runPrRecheckSession,
+  runPrReportSession,
+  runPrStageSession,
+} from './staged-pr.ts'
 import type { DevilBackend, DevilMode, DevilReviewOptions, PrBackground, PriorFinding, ReviewLane } from './types.ts'
 
 const VALID_LANES = new Set<ReviewLane>(['correctness', 'test-audit', 'contract-fact', 'security-cost'])
@@ -47,6 +68,13 @@ function numFlag(flags: Record<string, string | boolean>, key: string): number |
   if (!raw) return undefined
   const n = Number(raw)
   return Number.isFinite(n) && n > 0 ? n : undefined
+}
+
+function nonNegIntFlag(flags: Record<string, string | boolean>, key: string): number | undefined {
+  const raw = strFlag(flags, key)
+  if (raw === undefined) return undefined
+  const n = Number(raw)
+  return Number.isInteger(n) && n >= 0 ? n : undefined
 }
 
 async function readPrEvent(path: string): Promise<PrBackground | undefined> {
@@ -142,8 +170,16 @@ function printHelp(): void {
     '  devil-ci checks [--json]                                                      # 列出引擎内置的通用检查库（确定性 + AI）',
     '  devil-ci extract-priors --input <comment.md> --output <priors.json>',
     '  devil-ci quota [--json]                                                       # 查看本机实时额度与推荐通道',
+    '  devil-ci mcp-submit                                                           # 启动本地 stdio MCP 报告校验提交服务（供 agy/codex 调用）',
+    '  devil-ci install-mcp [--agy-bin <path>]                                       # 将 devil-ci-submit 注册到本机 Antigravity (agy) MCP 配置',
     '  devil-ci github-app-check --repo <owner/repo>                                 # 验证 GitHub App 私钥、安装授权与临时令牌换取',
     '  devil-ci pr --repo <owner/repo> --pr <num> [--channel auto|auto-free|agy-gemini|agy-claude|codex-local|openai-api|gemini-api] [--publish-status] [--auto-merge] [--expected-head-sha <sha>] [--expected-base-sha <sha>] [--expected-base-ref <ref>] [--require-github-app] [--ignore-self-check <name>] [--notify-feishu]',
+    '  devil-ci pr-plan    --repo <owner/repo> --pr <num> --session-id <id> [同 pr 参数] # Prepare Workspace：隔离合入树、选免费套餐、输出 stages_matrix 与 auto_merge',
+    '  devil-ci pr-stage   --session-id <id> --stage-index <0..N>                       # Devil CI：执行单个 Stage 并实时翻绿飞书进度卡与 GitHub Checks',
+    '  devil-ci pr-recheck --session-id <id>                                            # Recheck：独立二审法官裁决、发布 PR 评论与 Files Changed 行内批注',
+    '  devil-ci pr-merge   --session-id <id> [--ignore-self-check "Auto Merge,Report"]  # Auto Merge：按 base 锁定 merge.auto=true 原子合入',
+    '  devil-ci pr-report  --session-id <id> [--github-ci-result <status>]              # Report：收口飞书 Card 1、推送最终飞书 Card 2 战报并清理工作区',
+    '  devil-ci pr-judge   --session-id <id> [--ignore-self-check <name>]               # 兼容合并版终审（顺序执行 recheck -> merge -> report）',
     '  devil-ci feishu-send-approval --repo <owner/repo> --pr <num> (--chat-id <oc_xxx> | --user-id <ou_xxx>) [--profile <name>]',
     '  devil-ci feishu-bridge --repos <owner/repo,...> (--chat-id <oc_xxx> | --user-id <ou_xxx>) [--approver <ou_xxx>] [--profile <name>] [--auto-dispatch]',
     '  devil-ci feishu-install-service --repos <owner/repo,...> (--chat-id <oc_xxx> | --user-id <ou_xxx>) [--approver <ou_xxx>] [--profile <name>] [--auto-dispatch]',
@@ -219,6 +255,196 @@ async function main(): Promise<void> {
     return
   }
 
+  if (command === 'mcp-submit') {
+    await runSubmitMcpServer()
+    return
+  }
+
+  if (command === 'install-mcp') {
+    try {
+      const installed = await installSubmitMcpForAgy({ agyBinary: strFlag(flags, 'agy-bin') })
+      process.stdout.write(
+        `[devil-ci:mcp] 已注册本地 stdio MCP 服务 "${installed.serverName}"\n  command: ${installed.command} ${installed.args.join(' ')}\n`,
+      )
+    } catch (err: unknown) {
+      process.stderr.write(`[devil-ci:mcp] FATAL: ${err instanceof Error ? err.message : String(err)}\n`)
+      process.exitCode = 2
+    }
+    return
+  }
+
+  if (command === 'pr-plan') {
+    const repo = strFlag(flags, 'repo')
+    const prNumber = numFlag(flags, 'pr')
+    const sessionId = strFlag(flags, 'session-id')
+    if (!repo || !prNumber || !sessionId) {
+      process.stderr.write('pr-plan 需要 --repo <owner/repo>、--pr <number> 与 --session-id <id>\n')
+      process.exitCode = 2
+      return
+    }
+    const rawChannel = (strFlag(flags, 'channel') ?? 'auto-free') as ReviewChannelId
+    const notifyFeishu = flags['notify-feishu'] === true
+    const feishuProfile = strFlag(flags, 'feishu-profile') ?? process.env.DEVIL_CI_FEISHU_PROFILE?.trim()
+    const feishuChatId = strFlag(flags, 'feishu-chat-id') ?? process.env.DEVIL_CI_FEISHU_CHAT_ID?.trim()
+    const feishuUserId = strFlag(flags, 'feishu-user-id') ?? process.env.DEVIL_CI_FEISHU_USER_ID?.trim()
+    const feishuTarget = notifyFeishu && (feishuChatId || feishuUserId)
+      ? { chatId: feishuChatId, userId: feishuUserId }
+      : undefined
+    const actionsRunUrl = process.env.GITHUB_SERVER_URL && process.env.GITHUB_REPOSITORY && process.env.GITHUB_RUN_ID
+      ? `${process.env.GITHUB_SERVER_URL}/${process.env.GITHUB_REPOSITORY}/actions/runs/${process.env.GITHUB_RUN_ID}`
+      : undefined
+    try {
+      const planned = await runPrPlanSession({
+        repo,
+        prNumber,
+        sessionId,
+        channel: rawChannel,
+        mode: strFlag(flags, 'mode') === 'strict' ? 'strict' : 'nightmare',
+        publishStatus: flags['publish-status'] === true,
+        autoMerge: flags['auto-merge'] === true,
+        expectedHeadSha: strFlag(flags, 'expected-head-sha'),
+        expectedBaseSha: strFlag(flags, 'expected-base-sha'),
+        expectedBaseRef: strFlag(flags, 'expected-base-ref'),
+        requireGitHubApp: flags['require-github-app'] === true,
+        ignoreSelfCheck: strFlag(flags, 'ignore-self-check'),
+        statusContext: strFlag(flags, 'status-context'),
+        concurrency: numFlag(flags, 'concurrency'),
+        timeoutMs: (numFlag(flags, 'timeout-sec') ?? 600) * 1000,
+        feishuTarget,
+        feishuProfile,
+        actionsRunUrl,
+        githubOutputPath: strFlag(flags, 'github-output'),
+      })
+      process.stdout.write(
+        `[devil-ci:pr-plan] session=${planned.sessionId} engine=${planned.channelLabel} stages=${planned.stageCount} judge=${planned.judgeName}\n`,
+      )
+    } catch (err: unknown) {
+      const msg = err instanceof Error ? err.message : String(err)
+      process.stderr.write(`[devil-ci:pr-plan] FATAL: ${msg}\n`)
+      process.exitCode = 2
+    }
+    return
+  }
+
+  if (command === 'pr-stage') {
+    const sessionId = strFlag(flags, 'session-id')
+    const stageIndex = nonNegIntFlag(flags, 'stage-index')
+    if (!sessionId || stageIndex === undefined) {
+      process.stderr.write('pr-stage 需要 --session-id <id> 与 --stage-index <0..N>\n')
+      process.exitCode = 2
+      return
+    }
+    try {
+      const res = await runPrStageSession({ sessionId, stageIndex })
+      process.stdout.write(
+        `[devil-ci:pr-stage] stage=${stageIndex}:${res.stageName} status=${res.status} blocking=${res.blockingCount} errors=${res.errorCount} duration=${Math.round(res.durationMs / 1000)}s\n`,
+      )
+      if (res.status === 'blocked') process.exitCode = 1
+      else if (res.status === 'error') process.exitCode = 2
+    } catch (err: unknown) {
+      process.stderr.write(`[devil-ci:pr-stage] FATAL: ${err instanceof Error ? err.message : String(err)}\n`)
+      process.exitCode = 2
+    }
+    return
+  }
+
+  if (command === 'pr-recheck') {
+    const sessionId = strFlag(flags, 'session-id')
+    if (!sessionId) {
+      process.stderr.write('pr-recheck 需要 --session-id <id>\n')
+      process.exitCode = 2
+      return
+    }
+    try {
+      const res = await runPrRecheckSession({ sessionId })
+      process.stdout.write(
+        `[devil-ci:pr-recheck] conclusion=${res.verdict.conclusion} blocking=${res.verdict.blocking_findings.length} errors=${res.verdict.errors.length} report=${res.reportPath}\n`,
+      )
+      if (res.verdict.conclusion === 'blocked') process.exitCode = 1
+      else if (res.verdict.conclusion === 'error') process.exitCode = 2
+    } catch (err: unknown) {
+      process.stderr.write(`[devil-ci:pr-recheck] FATAL: ${err instanceof Error ? err.message : String(err)}\n`)
+      process.exitCode = 2
+    }
+    return
+  }
+
+  if (command === 'pr-merge') {
+    const sessionId = strFlag(flags, 'session-id')
+    if (!sessionId) {
+      process.stderr.write('pr-merge 需要 --session-id <id>\n')
+      process.exitCode = 2
+      return
+    }
+    try {
+      const res = await runPrMergeSession({
+        sessionId,
+        ignoreSelfCheck: strFlag(flags, 'ignore-self-check'),
+      })
+      if (res.skipped) {
+        process.stdout.write('[devil-ci:pr-merge] skipped (merge.auto=false)\n')
+        return
+      }
+      process.stdout.write(
+        `[devil-ci:pr-merge] merged=${Boolean(res.mergeResult?.merged)} actor=${res.mergeResult?.actor ?? 'unknown'} msg=${res.mergeResult?.message ?? ''}\n`,
+      )
+      if (!res.mergeResult?.merged) process.exitCode = 1
+    } catch (err: unknown) {
+      process.stderr.write(`[devil-ci:pr-merge] FATAL: ${err instanceof Error ? err.message : String(err)}\n`)
+      process.exitCode = 2
+    }
+    return
+  }
+
+  if (command === 'pr-report') {
+    const sessionId = strFlag(flags, 'session-id')
+    if (!sessionId) {
+      process.stderr.write('pr-report 需要 --session-id <id>\n')
+      process.exitCode = 2
+      return
+    }
+    try {
+      const cancelledFlag = flags.cancelled === true || strFlag(flags, 'cancelled')?.toLowerCase() === 'true'
+      const res = await runPrReportSession({
+        sessionId,
+        githubCiResult: strFlag(flags, 'github-ci-result'),
+        cancelled: cancelledFlag,
+        ignoreSelfCheck: strFlag(flags, 'ignore-self-check'),
+      })
+      process.stdout.write(
+        `[devil-ci:pr-report] sent_feishu=${res.sentFeishu} conclusion=${res.conclusion}\n`,
+      )
+    } catch (err: unknown) {
+      process.stderr.write(`[devil-ci:pr-report] FATAL: ${err instanceof Error ? err.message : String(err)}\n`)
+      process.exitCode = 2
+    }
+    return
+  }
+
+  if (command === 'pr-judge') {
+    const sessionId = strFlag(flags, 'session-id')
+    if (!sessionId) {
+      process.stderr.write('pr-judge 需要 --session-id <id>\n')
+      process.exitCode = 2
+      return
+    }
+    try {
+      const res = await runPrJudgeSession({
+        sessionId,
+        ignoreSelfCheck: strFlag(flags, 'ignore-self-check'),
+      })
+      process.stdout.write(
+        `[devil-ci:pr-judge] conclusion=${res.verdict.conclusion} blocking=${res.verdict.blocking_findings.length} merged=${Boolean(res.mergeResult?.merged)} report=${res.reportPath}\n`,
+      )
+      if (res.verdict.conclusion === 'blocked') process.exitCode = 1
+      else if (res.verdict.conclusion === 'error') process.exitCode = 2
+    } catch (err: unknown) {
+      process.stderr.write(`[devil-ci:pr-judge] FATAL: ${err instanceof Error ? err.message : String(err)}\n`)
+      process.exitCode = 2
+    }
+    return
+  }
+
   if (command === 'github-app-check') {
     const repo = strFlag(flags, 'repo')
     if (!repo) {
@@ -281,6 +507,23 @@ async function main(): Promise<void> {
         : '本机 CLI 审阅'
     let startedHeadSha = 'unknown'
     let startedLabel: string = rawChannel
+    let liveMessageId: string | undefined
+    let liveCardContext: Parameters<typeof buildRunningCard>[0] | null = null
+    let liveStageProgress: RunningStageProgress[] = []
+
+    const patchLiveCard = async (headerOverride?: { title: string; template: 'wathet' | 'green' | 'red' | 'orange' }) => {
+      if (!feishuTarget || !liveMessageId || !liveCardContext) return
+      await patchFeishuMessageCard({
+        messageId: liveMessageId,
+        larkProfile: feishuProfile,
+        card: buildRunningCard({
+          ...liveCardContext,
+          stageProgress: liveStageProgress,
+          headerStatusOverride: headerOverride,
+        }),
+      }).catch(() => {})
+    }
+
     try {
       const result = await runPrReview({
         repo,
@@ -299,31 +542,94 @@ async function main(): Promise<void> {
         concurrency: numFlag(flags, 'concurrency'),
         timeoutMs: (numFlag(flags, 'timeout-sec') ?? 600) * 1000,
         onProgress: (m) => process.stderr.write(`[devil-ci:pr] ${m}\n`),
+        onStageEvent: async (ev) => {
+          if (!feishuTarget || !liveMessageId) return
+          if (ev.type === 'plan_done') {
+            liveStageProgress = [
+              ...(ev.stages ?? ev.activeLanes.map((l) => ({ id: l, name: ev.stepNames[l] ?? l }))).map((st) => ({
+                id: st.id,
+                name: st.name,
+                status: 'pending' as const,
+              })),
+              { id: 'judge', name: ev.judgeName, status: 'pending' as const },
+            ]
+            await patchLiveCard()
+          } else if (ev.type === 'stage_start') {
+            const p = liveStageProgress.find((s) => s.id === ev.stageId)
+            if (p) {
+              p.status = 'running'
+              p.detail = `${ev.stepCount} 项审阅中`
+              await patchLiveCard()
+            }
+          } else if (ev.type === 'stage_done') {
+            const p = liveStageProgress.find((s) => s.id === ev.stageId)
+            if (p) {
+              p.status = ev.status
+              p.durationMs = ev.durationMs
+              p.detail = ev.status === 'passed' ? '0 阻断' : ev.status === 'blocked' ? `${ev.blockingCount} 阻断` : '异常'
+              await patchLiveCard()
+            }
+          } else if (ev.type === 'fail_fast_triggered' && ev.skippedStages) {
+            for (const sk of ev.skippedStages) {
+              const p = liveStageProgress.find((s) => s.id === sk.id)
+              if (p) {
+                p.status = 'skipped'
+                p.detail = `fail_fast at ${ev.stageName}`
+              }
+            }
+            await patchLiveCard()
+          } else if (ev.type === 'judge_start') {
+            const p = liveStageProgress.find((s) => s.id === 'judge')
+            if (p) {
+              p.status = 'running'
+              p.detail = `裁决 ${ev.candidateCount} 项`
+              await patchLiveCard()
+            }
+          } else if (ev.type === 'judge_done') {
+            const p = liveStageProgress.find((s) => s.id === 'judge')
+            if (p) {
+              p.status = ev.conclusion === 'pass' ? 'passed' : ev.conclusion === 'blocked' ? 'blocked' : 'error'
+              p.detail = ev.conclusion === 'pass' ? '已放行' : ev.conclusion === 'blocked' ? `${ev.blocking} 阻断` : `${ev.errors} 异常`
+            }
+            await patchLiveCard({
+              title: ev.conclusion === 'pass'
+                ? `✅ PR #${prNumber} Devil CI Completed · ${repo.split('/').pop()}`
+                : ev.conclusion === 'blocked'
+                  ? `🛑 PR #${prNumber} Devil CI Blocked · ${repo.split('/').pop()}`
+                  : `⚠️ PR #${prNumber} Devil CI Error · ${repo.split('/').pop()}`,
+              template: ev.conclusion === 'pass' ? 'green' : ev.conclusion === 'blocked' ? 'red' : 'orange',
+            })
+          }
+        },
         onStarted: async ({ pr, resolution, quotaBefore, mergePolicy }) => {
           startedHeadSha = pr.headSha
           startedLabel = resolution.label
           if (!feishuTarget) return
-          await sendFeishuCard({
+          liveCardContext = {
+            repo: pr.repo,
+            prNumber: pr.number,
+            prTitle: pr.title,
+            prAuthor: pr.author,
+            headRefName: pr.headRefName,
+            baseRefName: pr.baseRefName,
+            headSha: pr.headSha,
+            channelLabel: resolution.label,
+            channelTier: resolution.tier,
+            autoDispatched: true,
+            triggerLabel,
+            quotaReason: rawChannel === 'auto-free' ? quotaBefore.recommendedFreeReason : quotaBefore.recommendedReason,
+            mergePolicy,
+            actionsRunUrl,
+            prUrl: pr.url,
+          }
+          liveMessageId = await sendFeishuCard({
             target: feishuTarget,
             larkProfile: feishuProfile,
-            card: buildRunningCard({
-              repo: pr.repo,
-              prNumber: pr.number,
-              prTitle: pr.title,
-              prAuthor: pr.author,
-              headRefName: pr.headRefName,
-              baseRefName: pr.baseRefName,
-              headSha: pr.headSha,
-              channelLabel: resolution.label,
-              channelTier: resolution.tier,
-              autoDispatched: true,
-              triggerLabel,
-              quotaReason: rawChannel === 'auto-free' ? quotaBefore.recommendedFreeReason : quotaBefore.recommendedReason,
-              mergePolicy,
-              actionsRunUrl,
-              prUrl: pr.url,
-            }),
-          }).catch((e) => process.stderr.write(`[devil-ci:pr] 飞书开跑通知发送失败（非致命）: ${e instanceof Error ? e.message : String(e)}\n`))
+            card: buildRunningCard(liveCardContext),
+          }).catch((e) => {
+            process.stderr.write(`[devil-ci:pr] 飞书开跑通知发送失败（非致命）: ${e instanceof Error ? e.message : String(e)}\n`)
+            return undefined
+          })
         },
       })
       if (feishuTarget) {
